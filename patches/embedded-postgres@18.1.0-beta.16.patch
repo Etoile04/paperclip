@@ -1,7 +1,7 @@
 diff --git a/dist/index.js b/dist/index.js
 --- a/dist/index.js
 +++ b/dist/index.js
-@@ -23,7 +23,7 @@
+@@ -23,7 +23,7 @@ const { Client } = pg;
   * for a particular string, we need to force that string into the right locale.
   * @see https://github.com/leinelissen/embedded-postgres/issues/15
   */
@@ -10,7 +10,7 @@ diff --git a/dist/index.js b/dist/index.js
  // The default configuration options for the class
  const defaults = {
      databaseDir: path.join(process.cwd(), 'data', 'db'),
-@@ -133,7 +133,7 @@
+@@ -133,7 +133,7 @@ class EmbeddedPostgres {
                      `--pwfile=${passwordFile}`,
                      `--lc-messages=${LC_MESSAGES_LOCALE}`,
                      ...this.options.initdbFlags,
@@ -19,7 +19,21 @@ diff --git a/dist/index.js b/dist/index.js
                  // Connect to stderr, as that is where the messages get sent
                  (_a = process.stdout) === null || _a === void 0 ? void 0 : _a.on('data', (chunk) => {
                      // Parse the data as a string and log it
-@@ -177,7 +177,7 @@
+@@ -170,6 +170,13 @@ class EmbeddedPostgres {
+             ensureBinIsExecutable(postgres);
+             yield new Promise((resolve, reject) => {
+                 var _a;
++                let settled = false;
++                const settleResolve = () => {
++                    if (settled) return;
++                    settled = true;
++                    clearInterval(readinessPoller);
++                    resolve();
++                };
+                 // Spawn a postgres server
+                 this.process = spawn(postgres, [
+                     '-D',
+@@ -177,7 +184,7 @@ class EmbeddedPostgres {
                      '-p',
                      this.options.port.toString(),
                      ...this.options.postgresFlags,
@@ -28,3 +42,57 @@ diff --git a/dist/index.js b/dist/index.js
                  // Connect to stderr, as that is where the messages get sent
                  (_a = this.process.stderr) === null || _a === void 0 ? void 0 : _a.on('data', (chunk) => {
                      // Parse the data as a string and log it
+@@ -185,11 +192,52 @@ class EmbeddedPostgres {
+                     this.options.onLog(message);
+                     // GUARD: Check for the right message to determine server start
+                     if (message.includes('database system is ready to accept connections')) {
+-                        resolve();
++                        settleResolve();
++                    }
++                });
++                // NFM-5841: with logging_collector=on the 'database system is
++                // ready to accept connections' line is diverted into the
++                // collector's log files, so stderr never sees it and the
++                // readiness signal above would never fire. Poll for real query
++                // acceptance over the wire as a fallback readiness signal. A
++                // bare TCP connect is NOT sufficient (the postmaster binds its
++                // listen socket before recovery completes), so probe with an
++                // actual authenticated client connect: 57P03 'the database
++                // system is starting up' and ECONNREFUSED both mean "not yet";
++                // a successful connect means the server accepts queries.
++                // Whichever signal arrives first wins; both are single-shot via
++                // `settled`.
++                const probeQueryAcceptance = () => __awaiter(this, void 0, void 0, function* () {
++                    const client = new Client({
++                        host: '127.0.0.1',
++                        port: this.options.port,
++                        user: this.options.user,
++                        password: this.options.password,
++                        database: 'postgres',
++                        connectionTimeoutMillis: 1500,
++                    });
++                    try {
++                        yield client.connect();
++                        settleResolve();
++                    }
++                    catch (err) {
++                        // Not ready yet (starting up / not listening); keep polling.
++                    }
++                    finally {
++                        try {
++                            yield client.end();
++                        }
++                        catch (err) {
++                            // Socket already closed; nothing to clean up.
++                        }
+                     }
+                 });
++                const readinessPoller = setInterval(() => {
++                    void probeQueryAcceptance();
++                }, 500);
+                 // In case the process exits early, the promise is rejected.
+                 this.process.on('close', () => {
++                    clearInterval(readinessPoller);
+                     reject();
+                 });
+             });

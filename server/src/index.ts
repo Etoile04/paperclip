@@ -168,6 +168,7 @@ type EmbeddedPostgresCtor = new (opts: {
   port: number;
   persistent: boolean;
   initdbFlags?: string[];
+  postgresFlags?: string[];
   onLog?: (message: unknown) => void;
   onError?: (message: unknown) => void;
 }) => EmbeddedPostgresInstance;
@@ -561,6 +562,26 @@ async function startServerWithDatabaseTeardown(
           port,
           persistent: true,
           initdbFlags: ["--encoding=UTF8", "--locale=C", "--lc-messages=C"],
+          // NFM-5841: per-connection/query forensics for the embedded cluster,
+          // applied as managed server-start flags (same config shape as the
+          // honcho/hindsight clusters: logging_collector with a file sink under
+          // <dataDir>/log, daily/100MB rotation). logging_collector diverts the
+          // "ready to accept connections" startup line off stderr, so this
+          // depends on the extended embedded-postgres patch which resolves
+          // start() via a query-level readiness poller. Flags are re-applied on
+          // every supervisor respawn, making the config restart-persistent;
+          // they only take effect after an app-server restart (operator-gated).
+          postgresFlags: [
+            "-c", "logging_collector=on",
+            "-c", "log_connections=on",
+            "-c", "log_disconnections=on",
+            "-c", "log_min_duration_statement=500",
+            "-c", "log_directory=log",
+            "-c", "log_filename=postgresql-%Y-%m-%d.log",
+            "-c", "log_rotation_age=1d",
+            "-c", "log_rotation_size=100MB",
+            "-c", "log_timezone=UTC",
+          ],
           onLog: appendEmbeddedPostgresLog,
           onError: appendEmbeddedPostgresLog,
         });
