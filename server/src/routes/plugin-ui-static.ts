@@ -248,9 +248,15 @@ export function pluginUiStaticRoutes(db: Db, options: PluginUiStaticRouteOptions
     try {
       plugin = await registry.getById(pluginId);
     } catch (error) {
+      // PG "invalid input syntax for type uuid" (22P02) means the caller
+      // passed a plugin *key* where a UUID was expected — fall through to
+      // getByKey instead of 500-ing. Check both error shapes: node-pg sets
+      // `.code` directly, while drizzle-orm >=0.38 wraps it in
+      // DrizzleQueryError with the pg error on `.cause`.
       const maybeCode =
-        typeof error === "object" && error !== null && "code" in error
-          ? (error as { code?: unknown }).code
+        typeof error === "object" && error !== null
+          ? (("code" in error ? (error as { code?: unknown }).code : undefined) ??
+            (error as { cause?: { code?: unknown } }).cause?.code)
           : undefined;
       if (maybeCode !== "22P02") {
         throw error;
