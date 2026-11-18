@@ -259,6 +259,7 @@ import {
 } from "../attachment-types.js";
 import { retainBacklogHumanAssignment } from "../services/human-directed-work.js";
 import { queueIssueAssignmentWakeup } from "../services/issue-assignment-wakeup.js";
+import { isDispositionAssigneeSelfRestore } from "../services/issue-assignee-self-restore.js";
 import { shouldWakeAssigneeForIssueComment } from "../services/issue-comment-wakeup.js";
 import { createSecretProposalsService } from "../services/secret-proposals.js";
 import { notifySecretProposalResolution } from "../services/secret-proposal-notifications.js";
@@ -14769,7 +14770,21 @@ export function issueRoutes(
           // Restoring an assignee on completed work is not a reopen request.
           // Explicit reopen/resume transitions are already reflected in issue.status.
           !isClosedIssueStatus(issue.status) &&
-          deferWakeForGoal !== true
+          deferWakeForGoal !== true &&
+          // The heartbeat disposition releases then repair-PATCHes the same
+          // assignee within one run. That restore is recordkeeping, not an
+          // assignment event — waking it re-wakes the run that just finished
+          // (NFM-5940). Genuine transfers, board/user assignments, and orphan
+          // self-claims do not match the disposition shape and keep waking.
+          !(await isDispositionAssigneeSelfRestore(db, {
+            companyId: issue.companyId,
+            issueId: issue.id,
+            assigneeAgentId: issue.assigneeAgentId,
+            actorType: actor.actorType,
+            actorId: actor.actorId,
+            actorAgentId: actor.agentId,
+            actorRunId: actor.runId,
+          }))
         ) {
           addWakeup(issue.assigneeAgentId, {
             source: "assignment",
