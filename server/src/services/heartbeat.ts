@@ -184,6 +184,7 @@ import {
   routineRevisions,
   routineRuns,
   routines,
+  routineTriggers,
   toolMcpGateways,
   toolMcpGatewayTokens,
   toolCatalogEntries,
@@ -582,6 +583,7 @@ import {
 } from "./recovery/stranded-notice.js";
 import { withRecoveryContext } from "./recovery/status-only-context.js";
 import { recoveryService } from "./recovery/service.js";
+import { issueRecoveryActionService } from "./issue-recovery-actions.js";
 import {
   TERMINAL_DEATH_REARM_MAX_ATTEMPTS,
   TERMINAL_DEATH_REARM_RETRY_REASON,
@@ -12394,7 +12396,17 @@ export function heartbeatService(
     reason: string;
   };
 
+  // Last observed carrier heartbeat: the newest run's completion (finishedAt
+  // for terminal rows, updatedAt as fallback for rows that never finalized).
+  async function carrierLastHeartbeatAt(companyId: string, issueId: string) {
+    const latest = await carrierLatestIssueRun(companyId, issueId);
+    return latest?.finishedAt ?? latest?.updatedAt ?? null;
+  }
+
   async function collectSilentMonitorCarriers(now: Date): Promise<CarrierWatchdogSilentCarrier[]> {
+    const silent: CarrierWatchdogSilentCarrier[] = [];
+
+    // Surface (a): the carrier's next check is overdue past the threshold.
     const candidates = await db
       .select({
         id: issues.id,
@@ -12419,14 +12431,13 @@ export function heartbeatService(
       .orderBy(asc(issues.monitorNextCheckAt))
       .limit(CARRIER_WATCHDOG_SWEEP_LIMIT);
 
-    const silent: CarrierWatchdogSilentCarrier[] = [];
     for (const candidate of candidates) {
       if (await carrierIssueHasLiveRun(candidate.companyId, candidate.id)) continue;
       const silence = detectCarrierSilence({
         carrierId: candidate.id,
         kind: "monitor",
         expectedFireAt: candidate.monitorNextCheckAt,
-        lastHeartbeatAt: null,
+        lastHeartbeatAt: await carrierLastHeartbeatAt(candidate.companyId, candidate.id),
         hasLiveRun: false,
         now,
       });
@@ -12438,6 +12449,50 @@ export function heartbeatService(
           issueId: candidate.id,
           silenceMs: silence.silenceMs,
           reason: silence.reason ?? "overdue",
+        });
+      }
+    }
+
+    // Surface (b) — NFM-6116 (review Finding 2): a monitor policy that lost
+    // its next check (executionPolicy.monitor retained, monitorNextCheckAt
+    // null). Previously unreachable: the overdue-only collector passed
+    // lastHeartbeatAt: null and filtered on next-check presence, leaving the
+    // pure module's lost-next-check branch prod-dead.
+    const lostNextCheck = await db
+      .select({ id: issues.id, companyId: issues.companyId })
+      .from(issues)
+      .innerJoin(companies, eq(companies.id, issues.companyId))
+      .where(
+        and(
+          eq(companies.status, "active"),
+          sql`${issues.executionPolicy} -> 'monitor' is not null`,
+          isNull(issues.monitorNextCheckAt),
+          isNull(issues.assigneeUserId),
+          sql`${issues.assigneeAgentId} is not null`,
+          inArray(issues.status, ["todo", "in_progress", "in_review"]),
+        ),
+      )
+      .orderBy(asc(issues.updatedAt))
+      .limit(CARRIER_WATCHDOG_SWEEP_LIMIT);
+
+    for (const candidate of lostNextCheck) {
+      if (await carrierIssueHasLiveRun(candidate.companyId, candidate.id)) continue;
+      const silence = detectCarrierSilence({
+        carrierId: candidate.id,
+        kind: "monitor",
+        expectedFireAt: null,
+        lastHeartbeatAt: await carrierLastHeartbeatAt(candidate.companyId, candidate.id),
+        hasLiveRun: false,
+        now,
+      });
+      if (silence.silent && silence.silenceMs != null) {
+        silent.push({
+          carrierId: candidate.id,
+          kind: "monitor",
+          companyId: candidate.companyId,
+          issueId: candidate.id,
+          silenceMs: silence.silenceMs,
+          reason: silence.reason ?? "no next check",
         });
       }
     }
@@ -12495,6 +12550,167 @@ export function heartbeatService(
     return Boolean(cleared);
   }
 
+  // Routine-carrier live-run cross-check (review M6): an open routine run for
+  // this trigger means the expected fire DID materialize — the carrier is
+  // live, not silent.
+  async function carrierRoutineTriggerHasLiveRun(companyId: string, triggerId: string) {
+    const [row] = await db
+      .select({ one: sql<number>`1` })
+      .from(routineRuns)
+      .where(
+        and(
+          eq(routineRuns.companyId, companyId),
+          eq(routineRuns.triggerId, triggerId),
+          isNull(routineRuns.completedAt),
+        ),
+      )
+      .limit(1);
+    return Boolean(row);
+  }
+
+  // NFM-6116 Mechanic 2 surface (c) — review Finding 2: an adapter stuck in
+  // error status past the threshold on a scheduled-carrier owner. Previously
+  // unwired (zero adapterStatus references reached the tick), so the W49
+  // 24.3 h-silence signature — a dead adapter behind an INTACT schedule —
+  // was invisible to the watchdog.
+  async function collectSilentAdapterErrorCarriers(now: Date): Promise<CarrierWatchdogSilentCarrier[]> {
+    const errorSinceCutoff = new Date(now.getTime() - CARRIER_SILENCE_THRESHOLD_MS);
+    const errorAgents = await db
+      .select({
+        id: agents.id,
+        companyId: agents.companyId,
+        status: agents.status,
+        updatedAt: agents.updatedAt,
+      })
+      .from(agents)
+      .innerJoin(companies, eq(companies.id, agents.companyId))
+      .where(
+        and(
+          eq(companies.status, "active"),
+          eq(agents.status, "error"),
+          lt(agents.updatedAt, errorSinceCutoff),
+        ),
+      )
+      .limit(CARRIER_WATCHDOG_SWEEP_LIMIT);
+    if (errorAgents.length === 0) return [];
+
+    const silent: CarrierWatchdogSilentCarrier[] = [];
+    for (const agent of errorAgents) {
+      const ownedMonitorIssues = await db
+        .select({
+          id: issues.id,
+          companyId: issues.companyId,
+          monitorNextCheckAt: issues.monitorNextCheckAt,
+        })
+        .from(issues)
+        .where(
+          and(
+            eq(issues.companyId, agent.companyId),
+            eq(issues.assigneeAgentId, agent.id),
+            isNull(issues.assigneeUserId),
+            inArray(issues.status, ["todo", "in_progress", "in_review"]),
+            or(
+              isNotNull(issues.monitorNextCheckAt),
+              sql`${issues.executionPolicy} -> 'monitor' is not null`,
+            ),
+          ),
+        )
+        .limit(CARRIER_WATCHDOG_SWEEP_LIMIT);
+      const ownedRoutineCarriers = await db
+        .select({
+          carrierId: routineTriggers.id,
+          parentIssueId: routines.parentIssueId,
+          nextRunAt: routineTriggers.nextRunAt,
+        })
+        .from(routineTriggers)
+        .innerJoin(routines, eq(routineTriggers.routineId, routines.id))
+        .where(
+          and(
+            eq(routines.companyId, agent.companyId),
+            eq(routines.assigneeAgentId, agent.id),
+            eq(routines.status, "active"),
+            eq(routineTriggers.kind, "schedule"),
+            eq(routineTriggers.enabled, true),
+            eq(routineTriggers.archived, false),
+          ),
+        )
+        .limit(CARRIER_WATCHDOG_SWEEP_LIMIT);
+      if (ownedMonitorIssues.length === 0 && ownedRoutineCarriers.length === 0) continue;
+
+      const adapterObservation = {
+        adapterStatus: agent.status,
+        adapterStatusSince: agent.updatedAt,
+        ownsScheduledCarrier: true as const,
+      };
+      for (const issue of ownedMonitorIssues) {
+        if (await carrierIssueHasLiveRun(issue.companyId, issue.id)) continue;
+        const silence = detectCarrierSilence({
+          carrierId: issue.id,
+          kind: "monitor",
+          expectedFireAt: issue.monitorNextCheckAt,
+          lastHeartbeatAt: await carrierLastHeartbeatAt(issue.companyId, issue.id),
+          hasLiveRun: false,
+          ...adapterObservation,
+          now,
+        });
+        if (silence.silent && silence.silenceMs != null) {
+          silent.push({
+            carrierId: issue.id,
+            kind: "monitor",
+            companyId: issue.companyId,
+            issueId: issue.id,
+            silenceMs: silence.silenceMs,
+            reason: silence.reason ?? "adapter error",
+          });
+        }
+      }
+      for (const trigger of ownedRoutineCarriers) {
+        if (await carrierRoutineTriggerHasLiveRun(agent.companyId, trigger.carrierId)) continue;
+        const silence = detectCarrierSilence({
+          carrierId: trigger.carrierId,
+          kind: "routine",
+          expectedFireAt: trigger.nextRunAt,
+          lastHeartbeatAt: null,
+          hasLiveRun: false,
+          ...adapterObservation,
+          now,
+        });
+        if (silence.silent && silence.silenceMs != null) {
+          silent.push({
+            carrierId: trigger.carrierId,
+            kind: "routine",
+            companyId: agent.companyId,
+            issueId: trigger.parentIssueId,
+            silenceMs: silence.silenceMs,
+            reason: silence.reason ?? "adapter error",
+          });
+        }
+      }
+    }
+    return silent;
+  }
+
+  // NFM-6116 (review M4): the re-arm emits the design-note's
+  // [HEARTBEAT]-class system comment on the carrier issue so the wake is
+  // visible on the thread, not only in dispatch logs.
+  async function postCarrierRearmComment(carrier: CarrierWatchdogSilentCarrier) {
+    if (!carrier.issueId) return;
+    try {
+      await db.insert(issueComments).values({
+        companyId: carrier.companyId,
+        issueId: carrier.issueId,
+        body:
+          "[HEARTBEAT] Carrier heartbeat-silence watchdog (NFM-6116): the scheduled heartbeat on this " +
+          `carrier went silent (${carrier.reason}); a bounded re-arm was dispatched to restore the wake.`,
+      });
+    } catch (error) {
+      logger.warn(
+        { err: error, carrierId: carrier.carrierId, issueId: carrier.issueId },
+        "carrier watchdog re-arm comment failed",
+      );
+    }
+  }
+
   async function escalateSilentCarrier(carrier: CarrierWatchdogSilentCarrier, now: Date) {
     if (!carrier.issueId) {
       logger.warn(
@@ -12514,6 +12730,32 @@ export function heartbeatService(
       return false;
     }
     const latestRun = await carrierLatestIssueRun(carrier.companyId, carrier.issueId);
+    // NFM-6116 (review M5): feed the pure-module rate limit with the REAL
+    // last-escalation and evidence state — lastEscalationAt was hardcoded
+    // null at the tick, leaving the 6h re-escalation branch prod-dead. The
+    // recovery layer's own arm rate limit remains the second net.
+    const lastAction = await issueRecoveryActionService(db).getMostRecentForIssue(
+      carrier.companyId,
+      carrier.issueId,
+    );
+    const lastEscalationAt = lastAction?.lastAttemptAt
+      ? new Date(lastAction.lastAttemptAt)
+      : lastAction?.createdAt
+        ? new Date(lastAction.createdAt)
+        : null;
+    const hasNewEvidence = Boolean(
+      latestRun &&
+        latestRun.status === "failed" &&
+        latestRun.finishedAt &&
+        (!lastEscalationAt || latestRun.finishedAt.getTime() > lastEscalationAt.getTime()),
+    );
+    const decision = decideCarrierWatchdogAction({
+      silenceMs: carrier.silenceMs,
+      now,
+      lastEscalationAt,
+      hasNewEvidence,
+    });
+    if (decision.kind !== "escalate") return false;
     const updated = await recovery.escalateStrandedAssignedIssue({
       issue: issueRow,
       previousStatus,
@@ -12527,10 +12769,20 @@ export function heartbeatService(
   }
 
   async function carrierHeartbeatSilenceWatchdogTick(now = new Date()) {
-    const silentCarriers = [
+    const collected = [
       ...(await collectSilentMonitorCarriers(now)),
+      ...(await collectSilentAdapterErrorCarriers(now)),
       ...(await collectSilentRoutineCarriers(now)),
     ];
+    // Dedup: a carrier can be silent on several surfaces at once (e.g. an
+    // overdue schedule owned by an error adapter) — keep the loudest report.
+    const byCarrier = new Map<string, CarrierWatchdogSilentCarrier>();
+    for (const carrier of collected) {
+      const key = `${carrier.kind}:${carrier.carrierId}`;
+      const existing = byCarrier.get(key);
+      if (!existing || carrier.silenceMs > existing.silenceMs) byCarrier.set(key, carrier);
+    }
+    const silentCarriers = [...byCarrier.values()];
     if (silentCarriers.length === 0) {
       return { silent: 0, rearmed: 0, escalated: 0, capDeferred: 0 };
     }
@@ -12548,7 +12800,10 @@ export function heartbeatService(
         carrier.kind === "monitor"
           ? await rearmMonitorCarrier(carrier.companyId, carrier.carrierId, now)
           : await options.carrierSilenceRoutineProbe?.makeupDispatch(carrier.carrierId, now) === true;
-      if (cleared) rearmed += 1;
+      if (cleared) {
+        rearmed += 1;
+        await postCarrierRearmComment(carrier);
+      }
     }
 
     const escalationCandidates = silentCarriers.filter(
@@ -17217,10 +17472,20 @@ export function heartbeatService(
     agent: typeof agents.$inferSelect,
     opts?: { now?: Date; random?: () => number },
   ) {
+    const transientContract = readTransientRecoveryContractFromRun(run);
     const deathClass = classifyTerminalDeath({
       status: run.status,
       errorCode: run.errorCode,
-      hasLiveTransientContract: Boolean(readTransientRecoveryContractFromRun(run)),
+      // NFM-6116 (review Finding 1): the persisted error-family contract
+      // SURVIVES transient-ladder exhaustion, so contract presence alone
+      // answers the wrong question and the W49 signature (spent ladder +
+      // `acpx_turn_failed`) never reached the re-arm. The probe must be
+      // spend-aware — does the run still own an UNSPENT transient rung,
+      // derived exactly the way scheduleBoundedRetryForRun derives it?
+      hasLiveTransientContract:
+        Boolean(transientContract) &&
+        executionRetryAttemptCount(run, BOUNDED_TRANSIENT_HEARTBEAT_RETRY_REASON) <
+          BOUNDED_TRANSIENT_HEARTBEAT_RETRY_MAX_ATTEMPTS,
       processLossRetryPending:
         (run.processLossRetryCount ?? 0) < 1 &&
         (Boolean(run.processPid) || Boolean(run.processGroupId)),
@@ -17263,6 +17528,32 @@ export function heartbeatService(
         ((run.processLossRetryCount ?? 0) >= 1 &&
           (Boolean(run.processPid) || Boolean(run.processGroupId))),
     });
+    if (scheduled.outcome === "not_scheduled") {
+      // NFM-6116 (review M3): a declined schedule is NOT budget exhaustion —
+      // a legacy-reconciliation veto (or invokability/gate decline) reports
+      // as its own outcome with its own audit event, so the caller can
+      // distinguish "ladder spent" from "dispatch vetoed" and the release +
+      // strand-reconciler fall-through stays audited, not silent.
+      const declineReason = scheduled.reason ?? "terminal-death re-arm declined";
+      await appendRunEvent(run, {
+        eventType: "lifecycle",
+        stream: "system",
+        level: "warn",
+        message: `Terminal-death re-arm declined; explicit recovery disposition owns this episode (${declineReason})`,
+        payload: {
+          retryReason: TERMINAL_DEATH_REARM_RETRY_REASON,
+          deathClass,
+          declineReason,
+          declineErrorCode: scheduled.errorCode ?? null,
+        },
+      });
+      return {
+        outcome: "veto_declined" as const,
+        deathClass,
+        reason: declineReason,
+        errorCode: scheduled.errorCode ?? null,
+      };
+    }
     if (scheduled.outcome !== "scheduled") {
       return { outcome: "rearm_exhausted" as const, deathClass };
     }
@@ -17272,6 +17563,21 @@ export function heartbeatService(
       run: scheduled.run,
       attempt: consumedAttempts + 1,
     };
+  }
+
+  // NFM-6116 (review Finding 1): the exact production transient-exhaustion
+  // branch, extracted so tests drive the same two-step path the failure
+  // finalizer runs — the transient ladder gets its full budget first, and
+  // only a retry_exhausted outcome hands the run to the bounded re-arm.
+  async function runTransientExhaustionTerminalRearm(
+    run: typeof heartbeatRuns.$inferSelect,
+    agent: typeof agents.$inferSelect,
+  ) {
+    const transientSchedule = await scheduleBoundedRetryForRun(run, agent);
+    if (transientSchedule.outcome !== "retry_exhausted") {
+      return transientSchedule;
+    }
+    return scheduleTerminalDeathRearmForRun(run, agent);
   }
 
   async function promoteDueScheduledRetries(now = new Date()) {
@@ -19299,7 +19605,11 @@ export function heartbeatService(
     }
     // NFM-6116: when every existing process-loss path declined (native
     // runtime, retry budget already spent), the bounded terminal-death re-arm
-    // owns the next rungs so the issue cannot strand at retryAt=null.
+    // owns the next rungs so the issue cannot strand at retryAt=null. A
+    // veto_declined outcome (review M3: reconciliation veto / invokability /
+    // gate decline — audited inside the re-arm) and a rearm_exhausted outcome
+    // (budget spent — its own audit event) both fall through to the release
+    // + strand-reconciler disposition below, never to silence.
     if (!retriedRun && retryAgent) {
       const rearm = await scheduleTerminalDeathRearmForRun(finalizedRun, retryAgent, { now });
       if (rearm.outcome === "scheduled") {
@@ -26978,10 +27288,7 @@ export function heartbeatService(
             // NFM-6116: when this ladder exhausts (the W49 carrier signature),
             // the bounded terminal-death re-arm owns the next rungs instead
             // of leaving the issue with no scheduled wake.
-            const transientSchedule = await scheduleBoundedRetryForRun(livenessRun, agent);
-            if (transientSchedule.outcome === "retry_exhausted") {
-              await scheduleTerminalDeathRearmForRun(livenessRun, agent);
-            }
+            await runTransientExhaustionTerminalRearm(livenessRun, agent);
           } else if (
             outcome === "failed" &&
             !(await legacyExecutionNeedsReconciliationWithEvidence(db, livenessRun))
@@ -31508,6 +31815,17 @@ export function heartbeatService(
       const agent = await getAgent(run.agentId);
       if (!agent) return { outcome: "missing_agent" as const };
       return scheduleTerminalDeathRearmForRun(run, agent, opts);
+    },
+
+    // NFM-6116 (review Finding 1) — drives the same two-step production
+    // transient-exhaustion branch the failure finalizer runs (full transient
+    // budget first, then the bounded terminal-death re-arm on exhaustion).
+    transientExhaustionRearm: async (runId: string) => {
+      const run = await getRun(runId, { unsafeFullResultJson: true });
+      if (!run) return { outcome: "missing_run" as const };
+      const agent = await getAgent(run.agentId);
+      if (!agent) return { outcome: "missing_agent" as const };
+      return runTransientExhaustionTerminalRearm(run, agent);
     },
 
     reconcileStrandedAssignedIssues,

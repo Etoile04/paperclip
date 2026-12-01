@@ -3404,6 +3404,22 @@ export function routineService(
           }
         }
         if (!expectedFireAt) continue;
+        // NFM-6116 (review M6): cross-check live routine runs — an open
+        // routine run for this trigger within the silence window means the
+        // expected fire DID materialize; hardcoding hasLiveRun=false made an
+        // in-flight routine run re-dispatchable by the watchdog.
+        const liveWindowStart = new Date(expectedFireAt.getTime() - CARRIER_SILENCE_THRESHOLD_MS);
+        const [liveRoutineRun] = await db
+          .select({ id: routineRuns.id })
+          .from(routineRuns)
+          .where(
+            and(
+              eq(routineRuns.triggerId, row.carrierId),
+              isNull(routineRuns.completedAt),
+              gte(routineRuns.createdAt, liveWindowStart),
+            ),
+          )
+          .limit(1);
         silent.push({
           carrierId: row.carrierId,
           companyId: row.companyId,
@@ -3411,7 +3427,7 @@ export function routineService(
           parentIssueId: row.parentIssueId,
           expectedFireAt,
           lastHeartbeatAt,
-          hasLiveRun: false,
+          hasLiveRun: Boolean(liveRoutineRun),
         });
       }
       return silent;
