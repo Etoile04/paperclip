@@ -583,6 +583,20 @@ import {
 import { withRecoveryContext } from "./recovery/status-only-context.js";
 import { recoveryService } from "./recovery/service.js";
 import {
+  TERMINAL_DEATH_REARM_MAX_ATTEMPTS,
+  TERMINAL_DEATH_REARM_RETRY_REASON,
+  TERMINAL_DEATH_REARM_WAKE_REASON,
+  classifyTerminalDeath,
+  computeTerminalDeathRearmDelayMs,
+  terminalDeathRearmExhausted,
+} from "./recovery/terminal-death-rearm.js";
+import {
+  CARRIER_SILENCE_THRESHOLD_MS,
+  decideCarrierWatchdogAction,
+  detectCarrierSilence,
+  selectCarrierRearmsForTick,
+} from "./recovery/carrier-silence-watchdog.js";
+import {
   createRunDispatch,
   type PostCommitEffect,
   MAX_TURN_CONTINUATION_RETRY_REASON,
@@ -9514,6 +9528,27 @@ export interface HeartbeatServiceOptions {
     runId: string;
     issueId: string;
   }) => Promise<void>;
+  /**
+   * NFM-6116 Mechanic 2: routine-carrier probe for the heartbeat-silence
+   * watchdog. Routine triggers live in the routines service (heartbeat must
+   * not import it — it imports heartbeat), so the scheduler wires the probe
+   * here. Monitors are swept natively; routines ride this probe.
+   */
+  carrierSilenceRoutineProbe?: {
+    listSilentCarriers: (now: Date) => Promise<
+      Array<{
+        carrierId: string;
+        companyId: string;
+        routineId: string;
+        parentIssueId: string | null;
+        expectedFireAt: Date | null;
+        lastHeartbeatAt: Date | null;
+        hasLiveRun: boolean;
+      }>
+    >;
+    /** One bounded makeup dispatch; returns false when the carrier's own spacing gate declines. */
+    makeupDispatch: (carrierId: string, now: Date) => Promise<boolean>;
+  };
 }
 
 export async function cancelHeartbeatNativeRun(input: {
@@ -12309,6 +12344,246 @@ export function heartbeatService(
       checked: dueMonitors.length,
       triggered,
       skipped,
+    };
+  }
+
+  // NFM-6116 Mechanic 2 — carrier heartbeat silence watchdog. Monitors are
+  // swept natively (their schedule lives on the issue); routine carriers ride
+  // the injected probe. A silent carrier is re-armed (the wake equivalent)
+  // while the silence is inside the re-arm window, and escalated to the
+  // recovery owner once the window elapsed without a heartbeat — bounded by
+  // the per-tick re-arm cap and the recovery layer's own arm rate limit.
+  const CARRIER_WATCHDOG_SWEEP_LIMIT = 200;
+
+  async function carrierIssueHasLiveRun(companyId: string, issueId: string) {
+    const [row] = await db
+      .select({ one: sql<number>`1` })
+      .from(heartbeatRuns)
+      .where(
+        and(
+          eq(heartbeatRuns.companyId, companyId),
+          sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
+          inArray(heartbeatRuns.status, ["queued", "running", "scheduled_retry"]),
+        ),
+      )
+      .limit(1);
+    return Boolean(row);
+  }
+
+  async function carrierLatestIssueRun(companyId: string, issueId: string) {
+    const [row] = await db
+      .select()
+      .from(heartbeatRuns)
+      .where(
+        and(
+          eq(heartbeatRuns.companyId, companyId),
+          sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
+        ),
+      )
+      .orderBy(desc(heartbeatRuns.createdAt))
+      .limit(1);
+    return row ?? null;
+  }
+
+  type CarrierWatchdogSilentCarrier = {
+    carrierId: string;
+    kind: "monitor" | "routine";
+    companyId: string;
+    issueId: string | null;
+    silenceMs: number;
+    reason: string;
+  };
+
+  async function collectSilentMonitorCarriers(now: Date): Promise<CarrierWatchdogSilentCarrier[]> {
+    const candidates = await db
+      .select({
+        id: issues.id,
+        companyId: issues.companyId,
+        identifier: issues.identifier,
+        status: issues.status,
+        monitorNextCheckAt: issues.monitorNextCheckAt,
+        monitorWakeRequestedAt: issues.monitorWakeRequestedAt,
+      })
+      .from(issues)
+      .innerJoin(companies, eq(companies.id, issues.companyId))
+      .where(
+        and(
+          eq(companies.status, "active"),
+          isNotNull(issues.monitorNextCheckAt),
+          lte(issues.monitorNextCheckAt, new Date(now.getTime() - CARRIER_SILENCE_THRESHOLD_MS)),
+          isNull(issues.assigneeUserId),
+          sql`${issues.assigneeAgentId} is not null`,
+          inArray(issues.status, ["todo", "in_progress", "in_review"]),
+        ),
+      )
+      .orderBy(asc(issues.monitorNextCheckAt))
+      .limit(CARRIER_WATCHDOG_SWEEP_LIMIT);
+
+    const silent: CarrierWatchdogSilentCarrier[] = [];
+    for (const candidate of candidates) {
+      if (await carrierIssueHasLiveRun(candidate.companyId, candidate.id)) continue;
+      const silence = detectCarrierSilence({
+        carrierId: candidate.id,
+        kind: "monitor",
+        expectedFireAt: candidate.monitorNextCheckAt,
+        lastHeartbeatAt: null,
+        hasLiveRun: false,
+        now,
+      });
+      if (silence.silent && silence.silenceMs != null) {
+        silent.push({
+          carrierId: candidate.id,
+          kind: "monitor",
+          companyId: candidate.companyId,
+          issueId: candidate.id,
+          silenceMs: silence.silenceMs,
+          reason: silence.reason ?? "overdue",
+        });
+      }
+    }
+    return silent;
+  }
+
+  async function collectSilentRoutineCarriers(now: Date): Promise<CarrierWatchdogSilentCarrier[]> {
+    const probe = options.carrierSilenceRoutineProbe;
+    if (!probe) return [];
+    const carriers = await probe.listSilentCarriers(now);
+    const silent: CarrierWatchdogSilentCarrier[] = [];
+    for (const carrier of carriers) {
+      if (carrier.hasLiveRun) continue;
+      const silence = detectCarrierSilence({
+        carrierId: carrier.carrierId,
+        kind: "routine",
+        expectedFireAt: carrier.expectedFireAt,
+        lastHeartbeatAt: carrier.lastHeartbeatAt,
+        hasLiveRun: carrier.hasLiveRun,
+        now,
+      });
+      if (silence.silent && silence.silenceMs != null) {
+        silent.push({
+          carrierId: carrier.carrierId,
+          kind: "routine",
+          companyId: carrier.companyId,
+          issueId: carrier.parentIssueId,
+          silenceMs: silence.silenceMs,
+          reason: silence.reason ?? "overdue",
+        });
+      }
+    }
+    return silent;
+  }
+
+  async function rearmMonitorCarrier(companyId: string, issueId: string, now: Date) {
+    // Re-arm = clear a stale dispatch claim so the next tickDueIssueMonitors
+    // tick re-claims and dispatches. A fresh claim means the normal tick is
+    // already mid-flight — leave it alone.
+    const staleClaimCutoff = new Date(now.getTime() - 10 * 60 * 1000);
+    const [cleared] = await db
+      .update(issues)
+      .set({ monitorWakeRequestedAt: null, updatedAt: now })
+      .where(
+        and(
+          eq(issues.id, issueId),
+          eq(issues.companyId, companyId),
+          or(
+            isNull(issues.monitorWakeRequestedAt),
+            lt(issues.monitorWakeRequestedAt, staleClaimCutoff),
+          ),
+        ),
+      )
+      .returning({ id: issues.id });
+    return Boolean(cleared);
+  }
+
+  async function escalateSilentCarrier(carrier: CarrierWatchdogSilentCarrier, now: Date) {
+    if (!carrier.issueId) {
+      logger.warn(
+        { carrierId: carrier.carrierId, kind: carrier.kind, silenceMs: carrier.silenceMs },
+        "carrier heartbeat silence escalated without an anchor issue; recovery owner not reachable",
+      );
+      return false;
+    }
+    const [issueRow] = await db
+      .select()
+      .from(issues)
+      .where(and(eq(issues.id, carrier.issueId), eq(issues.companyId, carrier.companyId)))
+      .limit(1);
+    if (!issueRow || issueRow.assigneeUserId) return false;
+    const previousStatus = issueRow.status;
+    if (previousStatus !== "todo" && previousStatus !== "in_progress" && previousStatus !== "in_review") {
+      return false;
+    }
+    const latestRun = await carrierLatestIssueRun(carrier.companyId, carrier.issueId);
+    const updated = await recovery.escalateStrandedAssignedIssue({
+      issue: issueRow,
+      previousStatus,
+      latestRun,
+      comment:
+        "The scheduled heartbeat on this carrier has been silent beyond the watchdog re-arm window. " +
+        "Auto re-arm did not restore a heartbeat, so this is escalated to the recovery owner " +
+        "(NFM-6116 carrier heartbeat silence watchdog).",
+    });
+    return Boolean(updated);
+  }
+
+  async function carrierHeartbeatSilenceWatchdogTick(now = new Date()) {
+    const silentCarriers = [
+      ...(await collectSilentMonitorCarriers(now)),
+      ...(await collectSilentRoutineCarriers(now)),
+    ];
+    if (silentCarriers.length === 0) {
+      return { silent: 0, rearmed: 0, escalated: 0, capDeferred: 0 };
+    }
+
+    let rearmed = 0;
+    let escalated = 0;
+    const rearmCandidates = silentCarriers.filter(
+      (carrier) =>
+        decideCarrierWatchdogAction({ silenceMs: carrier.silenceMs, now, lastEscalationAt: null })
+          .kind === "rearm",
+    );
+    const selectedRearms = selectCarrierRearmsForTick(rearmCandidates);
+    for (const carrier of selectedRearms) {
+      const cleared =
+        carrier.kind === "monitor"
+          ? await rearmMonitorCarrier(carrier.companyId, carrier.carrierId, now)
+          : await options.carrierSilenceRoutineProbe?.makeupDispatch(carrier.carrierId, now) === true;
+      if (cleared) rearmed += 1;
+    }
+
+    const escalationCandidates = silentCarriers.filter(
+      (carrier) =>
+        decideCarrierWatchdogAction({ silenceMs: carrier.silenceMs, now, lastEscalationAt: null })
+          .kind === "escalate",
+    );
+    // Escalations ride the same per-tick cap: N simultaneous silenced
+    // carriers drain across ticks instead of emitting N notices at once.
+    // The recovery layer's 6 h arm rate limit bounds repeats per carrier.
+    const selectedEscalations = selectCarrierRearmsForTick(escalationCandidates);
+    for (const carrier of selectedEscalations) {
+      if (await escalateSilentCarrier(carrier, now)) escalated += 1;
+    }
+
+    if (rearmed > 0 || escalated > 0) {
+      logger.warn(
+        {
+          silent: silentCarriers.length,
+          rearmed,
+          escalated,
+          capDeferred:
+            rearmCandidates.length - selectedRearms.length +
+            (escalationCandidates.length - selectedEscalations.length),
+        },
+        "carrier heartbeat silence watchdog changed carrier state",
+      );
+    }
+    return {
+      silent: silentCarriers.length,
+      rearmed,
+      escalated,
+      capDeferred:
+        rearmCandidates.length - selectedRearms.length +
+        (escalationCandidates.length - selectedEscalations.length),
     };
   }
 
@@ -16930,6 +17205,75 @@ export function heartbeatService(
     });
   }
 
+  // NFM-6116 Mechanic 1 — bounded re-arm on terminal death. The existing
+  // ladders (transient, max-turn, interaction-continuation, process-loss
+  // retry-once) all exhaust to silence for `process_lost` /
+  // terminal-classified deaths; this adds ONE more bounded ladder in its own
+  // retry-reason namespace (≤3 attempts, escalating capped backoff with
+  // jitter) before the issue falls through to the explicit recovery
+  // disposition. All bounds/backoff values live in the pure decision module.
+  async function scheduleTerminalDeathRearmForRun(
+    run: typeof heartbeatRuns.$inferSelect,
+    agent: typeof agents.$inferSelect,
+    opts?: { now?: Date; random?: () => number },
+  ) {
+    const deathClass = classifyTerminalDeath({
+      status: run.status,
+      errorCode: run.errorCode,
+      hasLiveTransientContract: Boolean(readTransientRecoveryContractFromRun(run)),
+      processLossRetryPending:
+        (run.processLossRetryCount ?? 0) < 1 &&
+        (Boolean(run.processPid) || Boolean(run.processGroupId)),
+    });
+    if (!deathClass) return { outcome: "not_eligible" as const };
+    const consumedAttempts = executionRetryAttemptCount(run, TERMINAL_DEATH_REARM_RETRY_REASON);
+    if (terminalDeathRearmExhausted({ consumedAttempts })) {
+      await appendRunEvent(run, {
+        eventType: "lifecycle",
+        stream: "system",
+        level: "warn",
+        message: `Terminal-death re-arm budget exhausted after ${consumedAttempts} re-arm attempts; recovery disposition takes over`,
+        payload: {
+          retryReason: TERMINAL_DEATH_REARM_RETRY_REASON,
+          deathClass,
+          terminalDeathRearmAttempt: consumedAttempts,
+          maxAttempts: TERMINAL_DEATH_REARM_MAX_ATTEMPTS,
+        },
+      });
+      return { outcome: "rearm_exhausted" as const, deathClass };
+    }
+    const scheduled = await scheduleBoundedRetryForRun(run, agent, {
+      now: opts?.now,
+      retryReason: TERMINAL_DEATH_REARM_RETRY_REASON,
+      wakeReason: TERMINAL_DEATH_REARM_WAKE_REASON,
+      maxAttempts: TERMINAL_DEATH_REARM_MAX_ATTEMPTS,
+      delayMs: computeTerminalDeathRearmDelayMs({
+        nextAttempt: consumedAttempts + 1,
+        random: opts?.random,
+      }),
+      // NFM-6116: the re-arm must not replay provider actions that still need
+      // reconciliation, and an unsafe workspace archive cannot be repaired by
+      // any fresh turn. The bypass applies only when reconciliation is not
+      // required, or when the run carries the process-loss positive-death
+      // contract (tracked local child — same exception the retry-once
+      // contract uses). Otherwise the veto stands and the caller falls
+      // through to the explicit recovery disposition.
+      bypassLegacyReconciliationVeto:
+        !(await legacyExecutionNeedsReconciliationWithEvidence(db, run)) ||
+        ((run.processLossRetryCount ?? 0) >= 1 &&
+          (Boolean(run.processPid) || Boolean(run.processGroupId))),
+    });
+    if (scheduled.outcome !== "scheduled") {
+      return { outcome: "rearm_exhausted" as const, deathClass };
+    }
+    return {
+      outcome: "scheduled" as const,
+      deathClass,
+      run: scheduled.run,
+      attempt: consumedAttempts + 1,
+    };
+  }
+
   async function promoteDueScheduledRetries(now = new Date()) {
     const cutoff = await getWorktreeExecutionCutoff();
     const result = await runDispatch.promoteDueScheduledRetries({
@@ -18952,6 +19296,15 @@ export function heartbeatService(
           retryAgent,
         );
       retriedRun = scheduled?.outcome === "scheduled" ? scheduled.run : null;
+    }
+    // NFM-6116: when every existing process-loss path declined (native
+    // runtime, retry budget already spent), the bounded terminal-death re-arm
+    // owns the next rungs so the issue cannot strand at retryAt=null.
+    if (!retriedRun && retryAgent) {
+      const rearm = await scheduleTerminalDeathRearmForRun(finalizedRun, retryAgent, { now });
+      if (rearm.outcome === "scheduled") {
+        retriedRun = rearm.run;
+      }
     }
     if (!retriedRun) {
       await releaseIssueExecutionAndPromote(finalizedRun);
@@ -26622,15 +26975,32 @@ export function heartbeatService(
             outcome === "failed" &&
             readTransientRecoveryContractFromRun(livenessRun)
           ) {
-            await scheduleBoundedRetryForRun(livenessRun, agent);
+            // NFM-6116: when this ladder exhausts (the W49 carrier signature),
+            // the bounded terminal-death re-arm owns the next rungs instead
+            // of leaving the issue with no scheduled wake.
+            const transientSchedule = await scheduleBoundedRetryForRun(livenessRun, agent);
+            if (transientSchedule.outcome === "retry_exhausted") {
+              await scheduleTerminalDeathRearmForRun(livenessRun, agent);
+            }
           } else if (
             outcome === "failed" &&
             !(await legacyExecutionNeedsReconciliationWithEvidence(db, livenessRun))
           ) {
-            await scheduleInteractionContinuationInfrastructureRetryIfEligible(
-              livenessRun,
-              agent,
-            );
+            const interactionSchedule =
+              await scheduleInteractionContinuationInfrastructureRetryIfEligible(
+                livenessRun,
+                agent,
+              );
+            // NFM-6116: the interaction-continuation ladder declined (not
+            // eligible or not retryable) — terminal-classified deaths still
+            // get their bounded re-arm here instead of stranding silently.
+            if (!interactionSchedule || interactionSchedule.outcome !== "scheduled") {
+              await scheduleTerminalDeathRearmForRun(livenessRun, agent);
+            }
+          } else if (outcome === "failed") {
+            // NFM-6116: no existing ladder claimed this failed run at all —
+            // terminal-classified deaths still get the bounded re-arm.
+            await scheduleTerminalDeathRearmForRun(livenessRun, agent);
           }
           // NFM-5748: auth failures open/pause the recovery episode; a green
           // authenticated run on the affected adapter family is the only
@@ -31127,6 +31497,19 @@ export function heartbeatService(
       return scheduleBoundedRetryForRun(run, agent, opts);
     },
 
+    // NFM-6116 Mechanic 1 — exposed so recovery tests (and the watchdog) can
+    // drive the bounded terminal-death re-arm through the production path.
+    scheduleTerminalDeathRearm: async (
+      runId: string,
+      opts?: { now?: Date; random?: () => number },
+    ) => {
+      const run = await getRun(runId, { unsafeFullResultJson: true });
+      if (!run) return { outcome: "missing_run" as const };
+      const agent = await getAgent(run.agentId);
+      if (!agent) return { outcome: "missing_agent" as const };
+      return scheduleTerminalDeathRearmForRun(run, agent, opts);
+    },
+
     reconcileStrandedAssignedIssues,
     recoverPendingSessionGoalActions,
     recoverActiveSessionGoals,
@@ -31151,6 +31534,8 @@ export function heartbeatService(
     reconcilePhantomMergePasses,
 
     scanSilentActiveRuns,
+
+    carrierHeartbeatSilenceWatchdogTick,
 
     reconcileTaskWatchdogs,
 

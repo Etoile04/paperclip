@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { executionFailureRetryCount } from "./execution-recovery-attempt.js";
+import { accountingForScheduledRetry, executionFailureRetryCount, executionRetryAttemptCount } from "./execution-recovery-attempt.js";
 
 describe("failure attempts across resource waits", () => {
   it("preserves prior failures through subscription waits without trusting unrelated context", () => {
@@ -41,5 +41,32 @@ describe("persisted independent accounting", () => {
     ]) expect(executionFailureRetryCount({ scheduledRetryReason: "transient_failure", scheduledRetryAttempt: 2,
       contextSnapshot: { executionRetryAccounting },
     })).toBe(2);
+  });
+});
+
+describe("terminal-death re-arm lane (NFM-6116)", () => {
+  it("counts only its own rows: a re-arm rung reads its attempt, other reasons read zero", () => {
+    expect(executionRetryAttemptCount({ scheduledRetryReason: "terminal_death_rearm", scheduledRetryAttempt: 2 }, "terminal_death_rearm")).toBe(2);
+    expect(executionRetryAttemptCount({ scheduledRetryReason: "transient_failure", scheduledRetryAttempt: 2 }, "terminal_death_rearm")).toBe(0);
+    expect(executionRetryAttemptCount({ scheduledRetryReason: null, scheduledRetryAttempt: null }, "terminal_death_rearm")).toBe(0);
+  });
+
+  it("never bleeds its attempt counter into the shared failure budget", () => {
+    expect(executionFailureRetryCount({ scheduledRetryReason: "terminal_death_rearm", scheduledRetryAttempt: 3 })).toBe(0);
+    expect(executionFailureRetryCount({ scheduledRetryReason: "terminal_death_rearm", scheduledRetryAttempt: 3,
+      contextSnapshot: { executionRetryAccounting: { version: 1, failureRetries: 2, maxTurnContinuations: 0 } } })).toBe(2);
+  });
+
+  it("arming a re-arm rung preserves the source run's spent failure budget instead of overwriting it", () => {
+    const source = { scheduledRetryReason: "transient_failure" as const, scheduledRetryAttempt: 2 };
+    const accounting = accountingForScheduledRetry(source, "terminal_death_rearm", 1);
+    expect(accounting).toEqual({ version: 1, failureRetries: 2, maxTurnContinuations: 0 });
+  });
+
+  it("keeps the shared failure budget of successor runs verbatim (AC3: transient ladder unchanged)", () => {
+    const rearmRow = { scheduledRetryReason: "terminal_death_rearm" as const, scheduledRetryAttempt: 1,
+      contextSnapshot: { executionRetryAccounting: { version: 1, failureRetries: 2, maxTurnContinuations: 0 } } };
+    expect(executionRetryAttemptCount(rearmRow, "transient_failure")).toBe(2);
+    expect(executionRetryAttemptCount(rearmRow, "terminal_death_rearm")).toBe(1);
   });
 });

@@ -27,7 +27,9 @@ function savedAccounting(run: RetryRun): ExecutionRetryAccounting | null {
 }
 
 function historicalFailureCount(run: RetryRun): number {
-  if (run.scheduledRetryReason === "max_turns_continuation" || run.scheduledRetryReason === "issue_disposition_repair") return 0;
+  // NFM-6116: terminal-death re-arm rungs keep their attempt counter in their
+  // own lane; it must never bleed into the shared failure budget.
+  if (run.scheduledRetryReason === "max_turns_continuation" || run.scheduledRetryReason === "issue_disposition_repair" || run.scheduledRetryReason === "terminal_death_rearm") return 0;
   if (run.scheduledRetryReason === "ai_connection_busy" || run.scheduledRetryReason === "ai_connection_pool_wait") {
     const saved = count(run.contextSnapshot?.failureRetriesBeforeAiConnectionWait);
     if (saved !== null) return saved;
@@ -57,7 +59,9 @@ export function executionFailureRetryCount(run: RetryRun): number {
 }
 
 export function executionRetryAttemptCount(run: RetryRun, reason: string): number {
-  if (reason === "workspace_busy" || reason === "ai_connection_busy" || reason === "ai_connection_pool_wait") {
+  // NFM-6116: the terminal-death re-arm ladder counts only its own rows, so
+  // it can never extend (or be extended by) the shared failure budget.
+  if (reason === "workspace_busy" || reason === "ai_connection_busy" || reason === "ai_connection_pool_wait" || reason === "terminal_death_rearm") {
     return run.scheduledRetryReason === reason ? count(run.scheduledRetryAttempt) ?? 0 : 0;
   }
   const accounting = executionRetryAccounting(run);
@@ -67,6 +71,9 @@ export function executionRetryAttemptCount(run: RetryRun, reason: string): numbe
 export function accountingForScheduledRetry(run: RetryRun, reason: string, attempt: number): ExecutionRetryAccounting {
   const accounting = executionRetryAccounting(run);
   if (reason === "max_turns_continuation") accounting.maxTurnContinuations = attempt;
-  else if (reason !== "workspace_busy" && reason !== "ai_connection_busy" && reason !== "ai_connection_pool_wait") accounting.failureRetries = attempt;
+  // NFM-6116: terminal-death re-arms carry their attempt on
+  // contextSnapshot.scheduledRetryAttempt (named lane above) and must leave
+  // the shared failure budget of successor runs untouched.
+  else if (reason !== "workspace_busy" && reason !== "ai_connection_busy" && reason !== "ai_connection_pool_wait" && reason !== "terminal_death_rearm") accounting.failureRetries = attempt;
   return accounting;
 }
