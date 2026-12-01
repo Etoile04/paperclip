@@ -2883,6 +2883,15 @@ export function recoveryService(
       .set({
         status: nextStatus,
         errorReason,
+        // NFM-6118: same error-entry stamp contract as heartbeat
+        // finalizeAgentStatus — stamp on entering error, keep the original
+        // stamp when already in error (CASE reads the pre-update row), clear
+        // on leaving error, so the carrier watchdog's adapter-error surface
+        // ages on a churn-immune clock.
+        errorEnteredAt:
+          nextStatus === "error"
+            ? sql`case when ${agents.status} = 'error' then ${agents.errorEnteredAt} else ${new Date().toISOString()}::timestamptz end`
+            : null,
         lastHeartbeatAt: new Date(),
         updatedAt: new Date(),
       })
