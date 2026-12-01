@@ -1387,9 +1387,18 @@ async function startServerWithDatabaseTeardown(
   } | null = null;
 
   if (config.heartbeatSchedulerEnabled) {
-    const heartbeat = heartbeatService(db as any, { pluginWorkerManager });
-    heartbeatForShutdown = heartbeat;
     const routines = routineService(db as any, { pluginWorkerManager });
+    // NFM-6116 Mechanic 2: the carrier heartbeat-silence watchdog needs the
+    // routine-carrier probe (routine triggers live in the routines service).
+    const heartbeat = heartbeatService(db as any, {
+      pluginWorkerManager,
+      carrierSilenceRoutineProbe: {
+        listSilentCarriers: (now: Date) => routines.listSilentRoutineCarriers(now),
+        makeupDispatch: (carrierId: string, now: Date) =>
+          routines.makeupDispatchRoutineCarrier(carrierId, now),
+      },
+    });
+    heartbeatForShutdown = heartbeat;
     const statusCards = statusCardService(db as any);
     const issues = issueService(db as any);
     const mergedPullRequestConfirmations = issueThreadInteractionService(db as any, {
@@ -1974,6 +1983,11 @@ async function startServerWithDatabaseTeardown(
             .then(async () => {
               // NFM-5748: fire due auth-recovery re-enqueue retries.
               await heartbeat.sweepAuthRecoveryReenqueues();
+            })
+            .then(async () => {
+              // NFM-6116: carrier heartbeat silence watchdog — wake silent
+              // monitor/routine carriers, escalate persisting silence.
+              await heartbeat.carrierHeartbeatSilenceWatchdogTick();
             })
             .then(async () => {
               // NFM-5774: evaluate the turn-failure degradation signal.

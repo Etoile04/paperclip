@@ -1,7 +1,7 @@
 import { verifyAppWebhook } from "./app-webhook.js";
 import crypto from "node:crypto";
 import { verifyFirefliesWebhook } from "./fireflies-webhook.js";
-import { and, asc, desc, eq, gt, inArray, isNotNull, isNull, lte, ne, not, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, gte, inArray, isNotNull, isNull, lte, ne, not, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   agents,
@@ -62,6 +62,7 @@ import {
 import { trackRoutineRun } from "@paperclipai/shared/telemetry";
 import { conflict, forbidden, notFound, unauthorized, unprocessable } from "../errors.js";
 import { logger } from "../middleware/logger.js";
+import { CARRIER_SILENCE_THRESHOLD_MS } from "./recovery/carrier-silence-watchdog.js";
 import { resolveRunIdForWrite } from "./run-attribution.js";
 import { getTelemetryClient } from "../telemetry.js";
 import { getConfiguredSecretProvider } from "../secrets/configured-provider.js";
@@ -300,6 +301,23 @@ function isSubHourlyCronExpression(expression: string, timeZone: string, after: 
     cursor = nextTick;
   }
   return true;
+}
+
+// NFM-6116: estimate one full schedule period from two consecutive ticks so
+// the watchdog can name the missed fire of a claimed-forward trigger. Returns
+// null when the schedule is invalid or the period is implausible (> 40 days).
+function estimateCronPeriodMs(expression: string, timeZone: string, from: Date): number | null {
+  try {
+    const first = nextCronTickInTimeZone(expression, timeZone, from);
+    if (!first) return null;
+    const second = nextCronTickInTimeZone(expression, timeZone, first);
+    if (!second) return null;
+    const periodMs = second.getTime() - first.getTime();
+    if (periodMs <= 0 || periodMs > 40 * 24 * 60 * 60 * 1000) return null;
+    return periodMs;
+  } catch {
+    return null;
+  }
 }
 
 function nextResultText(status: string, issueId?: string | null) {
@@ -3324,6 +3342,146 @@ export function routineService(
       }
 
       return { triggered };
+    },
+
+    // NFM-6116 Mechanic 2 — carrier heartbeat silence watchdog probe. A
+    // routine carrier is silent when its schedule trigger is overdue past
+    // the threshold (tick starvation) or when the trigger was claimed
+    // forward but the expected fire never materialized a routine run (the
+    // "died pre-mint" signature).
+    listSilentRoutineCarriers: async (now: Date) => {
+      const overdueCutoff = new Date(now.getTime() - CARRIER_SILENCE_THRESHOLD_MS);
+      const rows = await db
+        .select({
+          carrierId: routineTriggers.id,
+          companyId: routines.companyId,
+          routineId: routines.id,
+          parentIssueId: routines.parentIssueId,
+          nextRunAt: routineTriggers.nextRunAt,
+          lastFiredAt: routineTriggers.lastFiredAt,
+          cronExpression: routineTriggers.cronExpression,
+          timezone: routineTriggers.timezone,
+          lastEnqueuedAt: routines.lastEnqueuedAt,
+        })
+        .from(routineTriggers)
+        .innerJoin(routines, eq(routineTriggers.routineId, routines.id))
+        .where(
+          and(
+            eq(routineTriggers.kind, "schedule"),
+            eq(routineTriggers.enabled, true),
+            eq(routineTriggers.archived, false),
+            eq(routines.status, "active"),
+            isNotNull(routineTriggers.nextRunAt),
+          ),
+        )
+        .limit(200);
+
+      const silent: Array<{
+        carrierId: string;
+        companyId: string;
+        routineId: string;
+        parentIssueId: string | null;
+        expectedFireAt: Date | null;
+        lastHeartbeatAt: Date | null;
+        hasLiveRun: boolean;
+      }> = [];
+      for (const row of rows) {
+        if (!row.nextRunAt || !row.cronExpression || !row.timezone) continue;
+        let expectedFireAt: Date | null = null;
+        const lastHeartbeatAt: Date | null = row.lastEnqueuedAt ?? row.lastFiredAt ?? null;
+        if (row.nextRunAt.getTime() <= overdueCutoff.getTime()) {
+          // Tick starvation / never-claimed: the schedule itself is overdue.
+          expectedFireAt = row.nextRunAt;
+        } else if (row.nextRunAt.getTime() > now.getTime() && row.lastFiredAt) {
+          // Claimed forward but the fire between the previous tick and this
+          // claim never materialized a heartbeat (died pre-mint).
+          const period = estimateCronPeriodMs(row.cronExpression, row.timezone, row.nextRunAt);
+          if (period != null) {
+            const missedFireAt = new Date(row.nextRunAt.getTime() - period);
+            if ((row.lastFiredAt?.getTime() ?? 0) < missedFireAt.getTime() - CARRIER_SILENCE_THRESHOLD_MS) {
+              expectedFireAt = missedFireAt;
+            }
+          }
+        }
+        if (!expectedFireAt) continue;
+        // NFM-6116 (review M6): cross-check live routine runs — an open
+        // routine run for this trigger within the silence window means the
+        // expected fire DID materialize; hardcoding hasLiveRun=false made an
+        // in-flight routine run re-dispatchable by the watchdog.
+        const liveWindowStart = new Date(expectedFireAt.getTime() - CARRIER_SILENCE_THRESHOLD_MS);
+        const [liveRoutineRun] = await db
+          .select({ id: routineRuns.id })
+          .from(routineRuns)
+          .where(
+            and(
+              eq(routineRuns.triggerId, row.carrierId),
+              isNull(routineRuns.completedAt),
+              gte(routineRuns.createdAt, liveWindowStart),
+            ),
+          )
+          .limit(1);
+        silent.push({
+          carrierId: row.carrierId,
+          companyId: row.companyId,
+          routineId: row.routineId,
+          parentIssueId: row.parentIssueId,
+          expectedFireAt,
+          lastHeartbeatAt,
+          hasLiveRun: Boolean(liveRoutineRun),
+        });
+      }
+      return silent;
+    },
+
+    // One bounded makeup dispatch per silent routine carrier. The carrier's
+    // own spacing gate declines when a routine run for this trigger already
+    // materialized inside the silence threshold window, so repeated watchdog
+    // ticks cannot pump unbounded makeups.
+    makeupDispatchRoutineCarrier: async (carrierId: string, now: Date) => {
+      const [row] = await db
+        .select({ trigger: routineTriggers, routine: routines })
+        .from(routineTriggers)
+        .innerJoin(routines, eq(routineTriggers.routineId, routines.id))
+        .where(
+          and(
+            eq(routineTriggers.id, carrierId),
+            eq(routineTriggers.kind, "schedule"),
+            eq(routineTriggers.enabled, true),
+            eq(routineTriggers.archived, false),
+            eq(routines.status, "active"),
+          ),
+        )
+        .limit(1);
+      if (!row || !row.trigger.nextRunAt || !row.trigger.cronExpression || !row.trigger.timezone) {
+        return false;
+      }
+      const spacingCutoff = new Date(now.getTime() - CARRIER_SILENCE_THRESHOLD_MS);
+      const [recentRun] = await db
+        .select({ id: routineRuns.id })
+        .from(routineRuns)
+        .where(
+          and(
+            eq(routineRuns.triggerId, carrierId),
+            gte(routineRuns.createdAt, spacingCutoff),
+          ),
+        )
+        .limit(1);
+      if (recentRun) return false;
+      try {
+        await dispatchRoutineRun({
+          routine: row.routine,
+          trigger: row.trigger,
+          source: "schedule",
+          nextRunAtOverride: row.trigger.nextRunAt,
+        });
+        return true;
+      } catch (error) {
+        logger.warn(
+          { err: error, carrierId, routineId: row.routine.id },
+          "carrier watchdog makeup dispatch failed",
+        );
+        return false;
+      }
     },
 
     syncRunStatusForIssue: async (issueId: string) => {
