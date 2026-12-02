@@ -2178,6 +2178,13 @@
       "when": 1788902405441,
       "tag": "0312_turn_failure_episode_kind",
       "breakpoints": true
+    },
+    {
+      "idx": 313,
+      "version": "7",
+      "when": 1788902405442,
+      "tag": "0313_agent_error_entered_at",
+      "breakpoints": true
     }
   ]
 }

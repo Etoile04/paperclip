@@ -541,6 +541,90 @@ describeEmbeddedPostgres("terminal-death re-arm + carrier silence watchdog (NFM-
     expect(result.rearmed).toBe(0);
   });
 
+  // NFM-6118: the adapter-error persistence gate must age on the error-entry
+  // clock, not on row touches. Timer-opted agents churn updated_at (and
+  // last_heartbeat_at) on every interval claim with no status write, and
+  // evaluateAgentInvokability does not block on status='error' — so without
+  // the churn-immune clock the surface stays dark for a timer-opted agent
+  // sitting in error past the threshold.
+  it("AC2 (NFM-6118): a timer-opted agent with a churning updatedAt but error persisted past the threshold is still reported silent", async () => {
+    const { companyId, agentId } = await seedCompanyAndAgent();
+    const now = new Date();
+    // The W49-style shape: the carrier's schedule itself is intact (next
+    // check still in the future) while the owning adapter sits in error.
+    const issueId = await seedIssue({
+      companyId,
+      agentId,
+      status: "in_progress",
+      monitorNextCheckAt: new Date(now.getTime() + 5 * MIN_MS),
+    });
+    await db
+      .update(agents)
+      .set({
+        status: "error",
+        errorEnteredAt: new Date(now.getTime() - 35 * MIN_MS),
+        updatedAt: new Date(now.getTime() - 2 * MIN_MS),
+      })
+      .where(eq(agents.id, agentId));
+
+    const heartbeat = heartbeatService(db as never);
+    const result = await heartbeat.carrierHeartbeatSilenceWatchdogTick(now);
+    expect(result.silent).toBe(1);
+    expect(result.rearmed).toBe(1);
+    const [issueRow] = await db.select().from(issues).where(eq(issues.id, issueId)).limit(1);
+    expect(issueRow!.monitorWakeRequestedAt).toBeNull();
+  });
+
+  it("AC2 (NFM-6118): a fresh adapter error inside the threshold is not flagged even when updatedAt churns", async () => {
+    const { companyId, agentId } = await seedCompanyAndAgent();
+    const now = new Date();
+    await seedIssue({
+      companyId,
+      agentId,
+      status: "in_progress",
+      monitorNextCheckAt: new Date(now.getTime() + 5 * MIN_MS),
+    });
+    await db
+      .update(agents)
+      .set({
+        status: "error",
+        errorEnteredAt: new Date(now.getTime() - 5 * MIN_MS),
+        updatedAt: new Date(now.getTime() - 1 * MIN_MS),
+      })
+      .where(eq(agents.id, agentId));
+
+    const heartbeat = heartbeatService(db as never);
+    const result = await heartbeat.carrierHeartbeatSilenceWatchdogTick(now);
+    expect(result.silent).toBe(0);
+    expect(result.rearmed).toBe(0);
+  });
+
+  it("NFM-6118: finalizeAgentStatus stamps errorEnteredAt on entering error, keeps it on repeat failures, clears it on leaving error", async () => {
+    const { companyId, agentId } = await seedCompanyAndAgent();
+    const heartbeat = heartbeatService(db as never);
+
+    await heartbeat.finalizeAgentStatus!(agentId, "failed", "boom");
+    let [row] = await db.select().from(agents).where(eq(agents.id, agentId)).limit(1);
+    expect(row!.status).toBe("error");
+    expect(row!.errorEnteredAt).toBeInstanceOf(Date);
+    const firstStamp = row!.errorEnteredAt!;
+
+    // A repeat failure while already in error must NOT refresh the stamp —
+    // refreshing would churn the clock the same way the timer claims do.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    await heartbeat.finalizeAgentStatus!(agentId, "failed", "boom again");
+    [row] = await db.select().from(agents).where(eq(agents.id, agentId)).limit(1);
+    expect(row!.status).toBe("error");
+    expect(row!.errorEnteredAt!.getTime()).toBe(firstStamp.getTime());
+
+    // Leaving error clears the clock alongside errorReason.
+    await heartbeat.finalizeAgentStatus!(agentId, "succeeded", null);
+    [row] = await db.select().from(agents).where(eq(agents.id, agentId)).limit(1);
+    expect(row!.status).toBe("idle");
+    expect(row!.errorEnteredAt).toBeNull();
+    expect(row!.errorReason).toBeNull();
+  });
+
   it("AC2: a same-carrier escalation inside the rate-limit window suppresses re-escalation without new evidence (review M5)", async () => {
     const { companyId, agentId } = await seedCompanyAndAgent();
     const now = new Date();

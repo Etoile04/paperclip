@@ -12581,6 +12581,7 @@ export function heartbeatService(
         companyId: agents.companyId,
         status: agents.status,
         updatedAt: agents.updatedAt,
+        errorEnteredAt: agents.errorEnteredAt,
       })
       .from(agents)
       .innerJoin(companies, eq(companies.id, agents.companyId))
@@ -12588,7 +12589,16 @@ export function heartbeatService(
         and(
           eq(companies.status, "active"),
           eq(agents.status, "error"),
-          lt(agents.updatedAt, errorSinceCutoff),
+          // NFM-6118: age the error on its entry clock, not on row touches.
+          // claimDueTimerHeartbeat bumps updated_at on every timer claim with
+          // no status write, so a timer-opted agent sitting in error would
+          // never cross this gate and the surface would stay dark. Rows that
+          // entered error before error_entered_at existed (null stamp) fall
+          // back to the row-touch clock, preserving the previous behavior.
+          // (Raw-SQL comparison: the timestamp must be ISO-string-bound with
+          // an explicit cast — the patched postgres driver rejects raw Date
+          // params and a sql-chunk left side skips drizzle column mapping.)
+          sql`coalesce(${agents.errorEnteredAt}, ${agents.updatedAt}) < ${errorSinceCutoff.toISOString()}::timestamptz`,
         ),
       )
       .limit(CARRIER_WATCHDOG_SWEEP_LIMIT);
@@ -12639,7 +12649,9 @@ export function heartbeatService(
 
       const adapterObservation = {
         adapterStatus: agent.status,
-        adapterStatusSince: agent.updatedAt,
+        // NFM-6118: silence age comes from the error-entry clock (coalescing
+        // to the row-touch clock for legacy null-stamp rows).
+        adapterStatusSince: agent.errorEnteredAt ?? agent.updatedAt,
         ownsScheduledCarrier: true as const,
       };
       for (const issue of ownedMonitorIssues) {
@@ -19225,6 +19237,16 @@ export function heartbeatService(
         errorReason:
           nextStatus === "error"
             ? truncateAgentErrorReason(failureReason)
+            : null,
+        // NFM-6118: stamp the wall-clock error entry so the carrier watchdog's
+        // adapter-error surface can age the error on a churn-immune clock.
+        // The CASE reads the PRE-update row: entering error stamps now,
+        // staying in error keeps the original stamp (re-refreshing it on
+        // repeat failures would churn the clock the same way timer claims
+        // churn updated_at); leaving error clears it alongside errorReason.
+        errorEnteredAt:
+          nextStatus === "error"
+            ? sql`case when ${agents.status} = 'error' then ${agents.errorEnteredAt} else ${new Date().toISOString()}::timestamptz end`
             : null,
         lastHeartbeatAt: new Date(),
         updatedAt: new Date(),
@@ -31852,6 +31874,10 @@ export function heartbeatService(
     reconcilePhantomMergePasses,
 
     scanSilentActiveRuns,
+
+    // NFM-6118 — exposed so tests can drive the agent status transition
+    // writer (the error-entry stamp) through the production path.
+    finalizeAgentStatus,
 
     carrierHeartbeatSilenceWatchdogTick,
 

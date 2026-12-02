@@ -346,7 +346,10 @@ export function pluginManagedAgentService(
         action: "plugin.managed_agent.relinked", entityType: "agent", entityId: agentId,
         details: { sourcePluginKey: options.pluginKey, managedResourceKey: declaration.agentKey, previousPluginId },
       });
-      return relinked as Agent;
+      // The row type carries schema-only columns (incl. NFM-6118
+      // error_entered_at) the shared Agent domain type does not, so the
+      // direct cast no longer passes TS comparability.
+      return relinked as unknown as Agent;
     });
   }
 

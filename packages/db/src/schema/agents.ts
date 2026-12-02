@@ -35,6 +35,12 @@ export const agents = pgTable(
     pauseReason: text("pause_reason"),
     pausedAt: timestamp("paused_at", { withTimezone: true }),
     errorReason: text("error_reason"),
+    // NFM-6118: wall-clock entry into `status = 'error'`, stamped by the
+    // status transition writers. Timer heartbeat claims keep touching
+    // `updated_at` without a status write, so the carrier watchdog's
+    // adapter-error silence surface must age on this clock, not on row
+    // touches. Null on rows that entered error before the column existed.
+    errorEnteredAt: timestamp("error_entered_at", { withTimezone: true }),
     permissions: jsonb("permissions").$type<Record<string, unknown>>().notNull().default({}),
     lastHeartbeatAt: timestamp("last_heartbeat_at", { withTimezone: true }),
     metadata: jsonb("metadata").$type<Record<string, unknown>>(),
