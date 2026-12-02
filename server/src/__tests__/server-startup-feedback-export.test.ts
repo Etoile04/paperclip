@@ -87,6 +87,16 @@ const {
     sweepStaleIssueLocks: vi.fn(async () => ({ cleared: 0 })),
     sweepPendingCleanupLeases: vi.fn(async () => ({ swept: 0, destroyed: 0, capped: 0 })),
     sweepExpiredRuntimeStatuses: vi.fn(() => 0),
+    // NFM-5748/NFM-6116/NFM-5774 sweeps in the periodic heartbeat chain —
+    // a missing member rejects the chain at its terminal catch and silently
+    // drops every later step.
+    sweepAuthRecoveryReenqueues: vi.fn(async () => undefined),
+    carrierHeartbeatSilenceWatchdogTick: vi.fn(async () => undefined),
+    evaluateTurnFailureSignal: vi.fn(async () => ({ evaluated: 0 })),
+    // Shutdown-path hooks wired from startServer when the heartbeat exists.
+    drainRunningRunsForShutdown: vi.fn(async () => ({ drained: 0 })),
+    drainActiveRunExecutions: vi.fn(async () => undefined),
+    prepareHotRestartShutdown: vi.fn(async () => ({ skipDrain: false })),
     tickTimers: vi.fn(async () => ({ checked: 0, enqueued: 0, skipped: 0 })),
   };
   const heartbeatServiceFactoryMock = vi.fn(() => heartbeatServiceMock);
@@ -217,20 +227,23 @@ vi.mock("detect-port", () => ({
   default: detectPortMock,
 }));
 
-vi.mock("@paperclipai/db", () => ({
-  createDb: createDbMock,
-  ensurePostgresDatabase: vi.fn(),
-  getPostgresDataDirectory: vi.fn(),
-  inspectMigrations: vi.fn(async () => ({ status: "upToDate" })),
-  applyPendingMigrations: vi.fn(),
-  reconcilePendingMigrationHistory: vi.fn(async () => ({ repairedMigrations: [] })),
-  formatDatabaseBackupResult: vi.fn(() => "ok"),
-  runDatabaseBackup: vi.fn(),
-  authUsers: {},
-  companies: {},
-  companyMemberships: {},
-  instanceUserRoles: {},
-}));
+// Partial mock: spread the real module so every schema export (documents,
+// issueDocuments, heartbeatRuns, ...) survives module-eval of the issues.ts:6
+// -> documents.ts import chain, and override only the db lifecycle helpers.
+vi.mock("@paperclipai/db", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@paperclipai/db")>();
+  return {
+    ...actual,
+    createDb: createDbMock,
+    ensurePostgresDatabase: vi.fn(),
+    getPostgresDataDirectory: vi.fn(),
+    inspectMigrations: vi.fn(async () => ({ status: "upToDate" })),
+    applyPendingMigrations: vi.fn(),
+    reconcilePendingMigrationHistory: vi.fn(async () => ({ repairedMigrations: [] })),
+    formatDatabaseBackupResult: vi.fn(() => "ok"),
+    runDatabaseBackup: vi.fn(),
+  };
+});
 
 vi.mock("../app.js", () => ({
   createApp: createAppMock,
@@ -574,6 +587,11 @@ describe("startServer feedback export wiring", () => {
 
   it("reconciles native replacements at startup and on the execution-control interval", async () => {
     loadConfigMock.mockReturnValue(buildTestConfig({ heartbeatSchedulerEnabled: true }));
+    // The NFM-5843 issues-list freshness canary defaults to the same 15s
+    // interval and registers after the execution-control timer, so its tick
+    // would be captured by the interval filter below instead of the
+    // execution-control sweep. This suite does not exercise the canary.
+    vi.stubEnv("PAPERCLIP_LIST_FRESHNESS_CANARY_INTERVAL_MS", "off");
     let executionControlTick: (() => void) | undefined;
     const setIntervalSpy = vi.spyOn(globalThis, "setInterval").mockImplementation(((
       callback: () => void,
@@ -597,6 +615,7 @@ describe("startServer feedback export wiring", () => {
       expect(reconcileSafeNativeReplacements).toHaveBeenCalledTimes(2);
     } finally {
       setIntervalSpy.mockRestore();
+      vi.unstubAllEnvs();
     }
   });
 

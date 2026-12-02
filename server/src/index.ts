@@ -1369,17 +1369,23 @@ async function startServerWithDatabaseTeardown(
   scheduleGitHubConnectionContinuitySweep();
 
   const secretProposals = createSecretProposalsService(db as any);
-    const decisionExecutor = decisionService(db as any, decisionServiceOptions);
-    const retentionExecutor = decisionRetentionService(db as any, {
-      notifyOriginAgent: createDecisionRetentionNotifyOriginAgent(heartbeat!.wakeup),
-    });
+  // The heartbeat service is null when the scheduler is disabled; wire the
+  // drain hooks only when it exists, and pass the wakeup as the nullable
+  // createDecisionRetentionNotifyOriginAgent contract expects (mirrors the
+  // decisionServiceOptions wakeup wiring above).
+  const decisionExecutor = decisionService(db as any, decisionServiceOptions);
+  const retentionExecutor = decisionRetentionService(db as any, {
+    notifyOriginAgent: createDecisionRetentionNotifyOriginAgent(heartbeat?.wakeup ?? null),
+  });
+  if (heartbeat) {
     drainHeartbeatRunsForShutdown = (signal, runIds) => (
-      heartbeat!.drainRunningRunsForShutdown(signal, new Date(), runIds)
+      heartbeat.drainRunningRunsForShutdown(signal, new Date(), runIds)
     );
     drainHeartbeatExecutionFinalizers = () =>
-      heartbeat!.drainActiveRunExecutions();
-    prepareHotRestartShutdown = heartbeat!.prepareHotRestartShutdown;
-    const environmentCustomImages = environmentCustomImageService(db as any, { pluginWorkerManager });
+      heartbeat.drainActiveRunExecutions();
+    prepareHotRestartShutdown = heartbeat.prepareHotRestartShutdown;
+  }
+  const environmentCustomImages = environmentCustomImageService(db as any, { pluginWorkerManager });
   // Wired into the SIGTERM/SIGINT shutdown path so in-flight adapter children
   // are terminated and their runs finalized before the process exits (NFM-4785).
   let heartbeatForShutdown: {
