@@ -1,0 +1,572 @@
+import type { Goal, Issue, Project } from "@paperclipai/shared";
+
+/**
+ * Goal progress — what the goal page's Progress tab is derived from.
+ *
+ * A goal owns no cards of its own: it links to sub-goals and projects, and cards
+ * reach it through either. `buildGoalProgressTree` takes the organization's
+ * cards, decides which belong to the goal, nests them the way their parent
+ * links do, and rolls leaf counts up through every container. The rest reads
+ * timestamps off those leaves (tempo, burn-up) or narrows the tree (filters).
+ * Pure functions only; nothing here fetches or stores.
+ *
+ * Counting rules, so every number on the tab agrees:
+ *   - A card belongs to the goal when its goalId is the goal or one of its
+ *     sub-goals, when it sits in a project linked to them, or when its parent
+ *     chain reaches such a card.
+ *   - Only leaves count. A card with children is a container: it rolls up its
+ *     leaves and adds nothing of its own.
+ *   - "done" means status "done". A cancelled leaf leaves the denominator.
+ */
+
+export type GoalProgressStatus = Issue["status"];
+
+/** Which of the host's own signals says a human is the next actor. */
+export type GoalProgressAttention = "none" | "blocked_attention" | "stalled_review";
+
+type GoalProgressIssueFields = Pick<
+  Issue,
+  | "id"
+  | "identifier"
+  | "title"
+  | "status"
+  | "parentId"
+  | "goalId"
+  | "projectId"
+  | "createdAt"
+  | "startedAt"
+  | "completedAt"
+  | "cancelledAt"
+  | "updatedAt"
+  | "blockerAttention"
+  | "reviewAttention"
+>;
+
+type AsArrived<T> = T extends Date ? Date | string : T;
+
+/**
+ * The slice of an issue the progress view reads. Timestamps are typed as they
+ * arrive: the shared types say Date, but a JSON response hands over strings.
+ */
+export type GoalProgressIssueInput = {
+  [K in keyof GoalProgressIssueFields]: AsArrived<GoalProgressIssueFields[K]>;
+};
+
+export interface GoalProgressCard {
+  id: string;
+  /** The issue's key (NFM-12), or null when it has none. */
+  identifier: string | null;
+  title: string;
+  status: GoalProgressStatus;
+  /** The link as stored; the tree decides which links it honours. */
+  parentId: string | null;
+  /** Epoch ms. */
+  createdAt: number;
+  startedAt: number | null;
+  completedAt: number | null;
+  cancelledAt: number | null;
+  updatedAt: number | null;
+  attention: GoalProgressAttention;
+  /** A blocked card whose blockers are being worked reads as in queue, as elsewhere in the app. */
+  glyphStatus: GoalProgressStatus | "in_queue";
+}
+
+/** Counts of the leaf cards under a point. Containers carry counts, never add their own status. */
+export interface GoalProgressTally {
+  backlog: number;
+  todo: number;
+  in_progress: number;
+  in_review: number;
+  blocked: number;
+  done: number;
+  cancelled: number;
+  /** Leaves where the host's signals say a human is the next actor. */
+  needsYou: number;
+}
+
+export interface GoalProgressNode {
+  card: GoalProgressCard;
+  children: GoalProgressNode[];
+  tally: GoalProgressTally;
+}
+
+export interface GoalProgressTree {
+  roots: GoalProgressNode[];
+  /** Every card in the tree, containers included, oldest first. */
+  cards: GoalProgressCard[];
+  /** The cards that count: every node without children, depth-first. */
+  leaves: GoalProgressCard[];
+  tally: GoalProgressTally;
+  /** Leaves that reach the goal through a goal link vs. through a linked project. */
+  viaGoal: number;
+  viaProject: number;
+}
+
+/** Display order for bars and legends: finished work first, then live work, then waiting. */
+export const GOAL_PROGRESS_STATUSES: readonly GoalProgressStatus[] = [
+  "done",
+  "in_progress",
+  "in_review",
+  "todo",
+  "backlog",
+  "blocked",
+  "cancelled",
+];
+
+export function emptyGoalProgressTally(): GoalProgressTally {
+  return {
+    backlog: 0,
+    todo: 0,
+    in_progress: 0,
+    in_review: 0,
+    blocked: 0,
+    done: 0,
+    cancelled: 0,
+    needsYou: 0,
+  };
+}
+
+/** Adds `add` into `into`. */
+function accumulate(into: GoalProgressTally, add: GoalProgressTally): void {
+  for (const status of GOAL_PROGRESS_STATUSES) into[status] += add[status];
+  into.needsYou += add.needsYou;
+}
+
+function tallyOfLeaf(card: GoalProgressCard): GoalProgressTally {
+  const tally = emptyGoalProgressTally();
+  tally[card.status] = 1;
+  if (card.attention !== "none") tally.needsYou = 1;
+  return tally;
+}
+
+export function isOpenGoalProgress(status: GoalProgressStatus): boolean {
+  return status !== "done" && status !== "cancelled";
+}
+
+/** Leaves that still count as open work. */
+export function openGoalProgress(tally: GoalProgressTally): number {
+  return tally.backlog + tally.todo + tally.in_progress + tally.in_review + tally.blocked;
+}
+
+/** Leaves in the denominator of a completion rate: cancelled cards leave it. */
+export function totalGoalProgress(tally: GoalProgressTally): number {
+  return GOAL_PROGRESS_STATUSES.reduce((n, status) => n + tally[status], 0) - tally.cancelled;
+}
+
+/** Completion rate in whole percent; null when there is nothing to measure. */
+export function donePercentGoalProgress(tally: GoalProgressTally): number | null {
+  const total = totalGoalProgress(tally);
+  return total === 0 ? null : Math.round((tally.done / total) * 100);
+}
+
+function toMs(value: Date | string | null | undefined): number | null {
+  if (value === null || value === undefined || value === "") return null;
+  const ms = value instanceof Date ? value.getTime() : Date.parse(value);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+export function toGoalProgressCard(issue: GoalProgressIssueInput): GoalProgressCard {
+  // The server's own "blocked" attention view counts both states as needing a
+  // human: a blocker that is waiting on nobody, and a chain that has stalled.
+  const blockedState = issue.status === "blocked" ? issue.blockerAttention?.state : undefined;
+  const reviewStalled = issue.status === "in_review" && issue.reviewAttention?.state === "stalled";
+  return {
+    id: issue.id,
+    identifier: issue.identifier,
+    title: issue.title,
+    status: issue.status,
+    parentId: issue.parentId,
+    createdAt: toMs(issue.createdAt) ?? 0,
+    startedAt: toMs(issue.startedAt),
+    completedAt: toMs(issue.completedAt),
+    cancelledAt: toMs(issue.cancelledAt),
+    updatedAt: toMs(issue.updatedAt),
+    attention:
+      blockedState === "needs_attention" || blockedState === "stalled"
+        ? "blocked_attention"
+        : reviewStalled
+          ? "stalled_review"
+          : "none",
+    glyphStatus:
+      issue.status === "blocked" && issue.blockerAttention?.state === "covered"
+        ? "in_queue"
+        : issue.status,
+  };
+}
+
+/** What to call a card: its key, or a short id when it has none. */
+export function goalProgressLabel(card: Pick<GoalProgressCard, "id" | "identifier">): string {
+  return card.identifier ?? card.id.slice(0, 8);
+}
+
+function compareGoalProgressCards(a: GoalProgressCard, b: GoalProgressCard): number {
+  return (
+    a.createdAt - b.createdAt ||
+    goalProgressLabel(a).localeCompare(goalProgressLabel(b), undefined, { numeric: true }) ||
+    a.id.localeCompare(b.id)
+  );
+}
+
+function push(map: Map<string, string[]>, key: string, value: string): void {
+  const list = map.get(key);
+  if (list) list.push(value);
+  else map.set(key, [value]);
+}
+
+export function buildGoalProgressTree(
+  goal: Pick<Goal, "id">,
+  allGoals: ReadonlyArray<Pick<Goal, "id" | "parentId">>,
+  allProjects: ReadonlyArray<Pick<Project, "id" | "goalId" | "goalIds" | "goals">>,
+  issues: ReadonlyArray<GoalProgressIssueInput>,
+): GoalProgressTree {
+  // The goal and its sub-goals, at any depth.
+  const goalIds = new Set<string>([goal.id]);
+  for (let grew = true; grew; ) {
+    grew = false;
+    for (const sub of allGoals) {
+      if (sub.parentId && goalIds.has(sub.parentId) && !goalIds.has(sub.id)) {
+        goalIds.add(sub.id);
+        grew = true;
+      }
+    }
+  }
+
+  const projectIds = new Set<string>();
+  for (const project of allProjects) {
+    const linked =
+      project.goalIds.some((id) => goalIds.has(id)) ||
+      project.goals.some((ref) => goalIds.has(ref.id)) ||
+      (project.goalId !== null && goalIds.has(project.goalId));
+    if (linked) projectIds.add(project.id);
+  }
+
+  const cards = new Map<string, GoalProgressCard>();
+  for (const issue of issues) cards.set(issue.id, toGoalProgressCard(issue));
+
+  // Direct members link through a goal or a linked project...
+  const direct = new Set<string>();
+  const viaGoal = new Set<string>();
+  for (const issue of issues) {
+    if (issue.goalId !== null && goalIds.has(issue.goalId)) {
+      direct.add(issue.id);
+      viaGoal.add(issue.id);
+    } else if (issue.projectId !== null && projectIds.has(issue.projectId)) {
+      direct.add(issue.id);
+    }
+  }
+
+  // ...and everything below a direct member joins through its parent chain.
+  const storedKids = new Map<string, string[]>();
+  for (const card of cards.values()) {
+    if (card.parentId !== null) push(storedKids, card.parentId, card.id);
+  }
+  const members = new Set<string>(direct);
+  const queue = [...direct];
+  while (queue.length > 0) {
+    const id = queue.pop()!;
+    for (const kid of storedKids.get(id) ?? []) {
+      if (members.has(kid)) continue;
+      members.add(kid);
+      queue.push(kid);
+    }
+  }
+
+  // A parent link counts only when it names another member. Self-links and
+  // links out of the tree make the card a root instead of dropping it.
+  const parentOf = new Map<string, string | null>();
+  const kids = new Map<string, string[]>();
+  for (const id of members) {
+    const { parentId } = cards.get(id)!;
+    const link = parentId !== null && parentId !== id && members.has(parentId) ? parentId : null;
+    parentOf.set(id, link);
+    if (link !== null) push(kids, link, id);
+  }
+
+  // A loop of parent links has no root, so nothing in or under it is reachable.
+  // Cut the loop where a walk up from an unreachable card first repeats.
+  const reached = new Set<string>();
+  const reach = (start: string): void => {
+    const stack = [start];
+    while (stack.length > 0) {
+      const id = stack.pop()!;
+      if (reached.has(id)) continue;
+      reached.add(id);
+      for (const kid of kids.get(id) ?? []) stack.push(kid);
+    }
+  };
+  for (const [id, link] of parentOf) {
+    if (link === null) reach(id);
+  }
+  const memberCards = [...members].map((id) => cards.get(id)!).sort(compareGoalProgressCards);
+  for (const { id } of memberCards) {
+    if (reached.has(id)) continue;
+    const walked = new Set<string>();
+    let cut = id;
+    while (!walked.has(cut)) {
+      walked.add(cut);
+      cut = parentOf.get(cut)!;
+    }
+    const link = parentOf.get(cut) ?? null;
+    if (link !== null) {
+      kids.set(link, (kids.get(link) ?? []).filter((kid) => kid !== cut));
+    }
+    parentOf.set(cut, null);
+    reach(cut);
+  }
+
+  const nodeOf = new Map<string, GoalProgressNode>();
+  for (const id of members) {
+    nodeOf.set(id, { card: cards.get(id)!, children: [], tally: emptyGoalProgressTally() });
+  }
+  const roots: GoalProgressNode[] = [];
+  for (const [id, link] of parentOf) {
+    const node = nodeOf.get(id)!;
+    if (link === null) roots.push(node);
+    else nodeOf.get(link)!.children.push(node);
+  }
+  roots.sort((a, b) => compareGoalProgressCards(a.card, b.card));
+
+  const leaves: GoalProgressCard[] = [];
+  const rollUp = (node: GoalProgressNode): GoalProgressTally => {
+    node.children.sort((a, b) => compareGoalProgressCards(a.card, b.card));
+    if (node.children.length === 0) {
+      leaves.push(node.card);
+      return tallyOfLeaf(node.card);
+    }
+    node.tally = emptyGoalProgressTally();
+    for (const child of node.children) accumulate(node.tally, rollUp(child));
+    return node.tally;
+  };
+  const tally = emptyGoalProgressTally();
+  for (const root of roots) accumulate(tally, rollUp(root));
+
+  // How each leaf reaches the goal: its nearest direct ancestor-or-self says.
+  let goalLeaves = 0;
+  let projectLeaves = 0;
+  for (const leaf of leaves) {
+    for (let at: string | null = leaf.id; at !== null; at = parentOf.get(at) ?? null) {
+      if (viaGoal.has(at)) {
+        goalLeaves += 1;
+        break;
+      }
+      if (direct.has(at)) {
+        projectLeaves += 1;
+        break;
+      }
+    }
+  }
+
+  return {
+    roots,
+    cards: memberCards,
+    leaves,
+    tally,
+    viaGoal: goalLeaves,
+    viaProject: projectLeaves,
+  };
+}
+
+/** Ids of every card that has children, i.e. the epic and milestone containers. */
+export function goalProgressContainerIds(tree: Pick<GoalProgressTree, "roots">): string[] {
+  const ids: string[] = [];
+  const walk = (node: GoalProgressNode): void => {
+    for (const child of node.children) walk(child);
+    if (node.children.length > 0) ids.push(node.card.id);
+  };
+  for (const root of tree.roots) walk(root);
+  return ids;
+}
+
+// ---------------------------------------------------------------------------
+// Tempo
+// ---------------------------------------------------------------------------
+
+const DAY_MS = 86_400_000;
+
+/** Too few finished cards make a percentile meaningless, so ageing waits for this many. */
+export const GOAL_PROGRESS_MIN_AGING_SAMPLES = 10;
+
+/** When a done card finished. Falls back to its last update if the host never stamped it. */
+export function goalProgressDoneAt(card: GoalProgressCard): number | null {
+  return card.status === "done" ? (card.completedAt ?? card.updatedAt) : null;
+}
+
+function goalProgressCancelledAt(card: GoalProgressCard): number | null {
+  return card.status === "cancelled" ? (card.cancelledAt ?? card.updatedAt) : null;
+}
+
+export interface GoalProgressTempo {
+  openCount: number;
+  doneLast7: number;
+  createdLast7: number;
+  /** Cards finished per week over the last four weeks. */
+  donePerWeek: number;
+  /** Weeks to finish the open cards at that pace; null when nothing finished in four weeks. */
+  weeksLeft: number | null;
+  /** 85th percentile of finished-card duration; null below GOAL_PROGRESS_MIN_AGING_SAMPLES. */
+  p85Ms: number | null;
+  /** Open cards that started longer ago than p85. */
+  aging: number;
+}
+
+export function goalProgressTempo(
+  leaves: ReadonlyArray<GoalProgressCard>,
+  now: number,
+): GoalProgressTempo {
+  let openCount = 0;
+  let doneLast7 = 0;
+  let createdLast7 = 0;
+  let doneLast28 = 0;
+  const durations: number[] = [];
+  for (const card of leaves) {
+    if (card.status === "done") {
+      const finishedAt = goalProgressDoneAt(card);
+      if (finishedAt !== null) {
+        if (finishedAt >= now - 7 * DAY_MS) doneLast7 += 1;
+        if (finishedAt >= now - 28 * DAY_MS) doneLast28 += 1;
+        if (card.startedAt !== null && finishedAt > card.startedAt) {
+          durations.push(finishedAt - card.startedAt);
+        }
+      }
+    } else if (card.status !== "cancelled") {
+      openCount += 1;
+    }
+    if (card.createdAt >= now - 7 * DAY_MS) createdLast7 += 1;
+  }
+  durations.sort((a, b) => a - b);
+  const p85Ms =
+    durations.length >= GOAL_PROGRESS_MIN_AGING_SAMPLES
+      ? durations[Math.floor(0.85 * (durations.length - 1))]!
+      : null;
+  let aging = 0;
+  if (p85Ms !== null) {
+    for (const card of leaves) {
+      if (isGoalProgressAging(card, now, p85Ms)) aging += 1;
+    }
+  }
+  return {
+    openCount,
+    doneLast7,
+    createdLast7,
+    donePerWeek: doneLast28 / 4,
+    weeksLeft: doneLast28 > 0 ? openCount / (doneLast28 / 4) : null,
+    p85Ms,
+    aging,
+  };
+}
+
+/** An open card that started longer ago than the p85 of finished cards. */
+export function isGoalProgressAging(
+  card: GoalProgressCard,
+  now: number,
+  p85Ms: number | null,
+): boolean {
+  return (
+    p85Ms !== null &&
+    isOpenGoalProgress(card.status) &&
+    card.startedAt !== null &&
+    now - card.startedAt > p85Ms
+  );
+}
+
+export interface GoalProgressBurnupPoint {
+  t: number;
+  scope: number;
+  done: number;
+}
+
+export interface GoalProgressBurnup {
+  start: number;
+  end: number;
+  stepMs: number;
+  points: GoalProgressBurnupPoint[];
+}
+
+/**
+ * Scope against finished over time. Scope is cards created so far minus cards
+ * cancelled so far, which is the denominator the header uses; "done" is cards
+ * whose finish time has passed. Daily points for a goal under four weeks old,
+ * weekly after that.
+ */
+export function goalProgressBurnup(
+  leaves: ReadonlyArray<GoalProgressCard>,
+  now: number,
+): GoalProgressBurnup {
+  const start = leaves.reduce(
+    (first, leaf) => (leaf.createdAt > 0 && leaf.createdAt < first ? leaf.createdAt : first),
+    now - 2 * DAY_MS,
+  );
+  const span = now - start;
+  const stepMs = span <= 28 * DAY_MS ? DAY_MS : 7 * DAY_MS;
+  const points: GoalProgressBurnupPoint[] = [];
+  for (let k = 0, count = Math.max(1, Math.ceil(span / stepMs)); k <= count; k += 1) {
+    const t = Math.min(now, start + k * stepMs);
+    points.push({
+      t,
+      scope:
+        leaves.filter((leaf) => leaf.createdAt <= t).length -
+        leaves.filter((leaf) => (goalProgressCancelledAt(leaf) ?? Infinity) <= t).length,
+      done: leaves.filter((leaf) => (goalProgressDoneAt(leaf) ?? Infinity) <= t).length,
+    });
+  }
+  return { start, end: now, stepMs, points };
+}
+
+// ---------------------------------------------------------------------------
+// Filters
+// ---------------------------------------------------------------------------
+
+export type GoalProgressFilter = "all" | "open" | "needs" | "recent" | "aged";
+
+/** The filters that narrow the tree. "all" shows everything and never narrows. */
+export type GoalProgressNarrowFilter = Exclude<GoalProgressFilter, "all">;
+
+export const GOAL_PROGRESS_FILTERS: readonly GoalProgressFilter[] = [
+  "all",
+  "open",
+  "needs",
+  "recent",
+  "aged",
+];
+
+/** Which leaves a narrow filter keeps. */
+export function goalProgressMatchingLeaves(
+  leaves: ReadonlyArray<GoalProgressCard>,
+  filter: GoalProgressNarrowFilter,
+  now: number,
+  p85Ms: number | null,
+): Set<string> {
+  const kept = new Set<string>();
+  for (const card of leaves) {
+    const keep =
+      filter === "open"
+        ? isOpenGoalProgress(card.status)
+        : filter === "needs"
+          ? card.attention !== "none"
+          : filter === "recent"
+            ? (goalProgressDoneAt(card) ?? 0) >= now - 7 * DAY_MS
+            : isGoalProgressAging(card, now, p85Ms);
+    if (keep) kept.add(card.id);
+  }
+  return kept;
+}
+
+/** How many kept leaves sit under each container, and under the tree as a whole. */
+export function countGoalProgressMatches(
+  tree: Pick<GoalProgressTree, "roots">,
+  leafIds: ReadonlySet<string>,
+): { total: number; byContainer: Map<string, number> } {
+  const byContainer = new Map<string, number>();
+  const walk = (node: GoalProgressNode): number => {
+    let total = 0;
+    if (node.children.length === 0) total = leafIds.has(node.card.id) ? 1 : 0;
+    else {
+      for (const child of node.children) total += walk(child);
+      byContainer.set(node.card.id, total);
+    }
+    return total;
+  };
+  let total = 0;
+  for (const root of tree.roots) total += walk(root);
+  return { total, byContainer };
+}

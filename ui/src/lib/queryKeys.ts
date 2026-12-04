@@ -295,6 +295,8 @@ export const queryKeys = {
   },
   issues: {
     list: (companyId: string) => ["issues", companyId] as const,
+    goalProgress: (companyId: string) =>
+      ["issues", companyId, "goal-progress"] as const,
     mentionPool: (companyId: string) =>
       ["issues", companyId, "mention-pool"] as const,
     search: (

@@ -11,6 +11,7 @@ import { useBreadcrumbs } from "../context/BreadcrumbContext";
 import { queryKeys } from "../lib/queryKeys";
 import { GoalProperties } from "../components/GoalProperties";
 import { GoalTree } from "../components/GoalTree";
+import { GoalProgress } from "../components/goal-progress/GoalProgress";
 import { StatusBadge } from "../components/StatusBadge";
 import { InlineEditor } from "../components/InlineEditor";
 import { EntityRow } from "../components/EntityRow";
@@ -176,8 +177,9 @@ export function GoalDetail() {
         />
       </div>
 
-      <Tabs defaultValue="children">
+      <Tabs defaultValue="progress">
         <TabsList>
+          <TabsTrigger value="progress">Progress</TabsTrigger>
           <TabsTrigger value="children">
             Sub-Goals ({childGoals.length})
           </TabsTrigger>
@@ -185,6 +187,17 @@ export function GoalDetail() {
             Projects ({linkedProjects.length})
           </TabsTrigger>
         </TabsList>
+
+        {/* Keyed by goal so the tree's expanded rows and filter start over on another goal. */}
+        <TabsContent value="progress" className="mt-4">
+          <GoalProgress
+            key={goal.id}
+            goal={goal}
+            companyId={goal.companyId}
+            allGoals={allGoals ?? []}
+            allProjects={allProjects ?? []}
+          />
+        </TabsContent>
 
         <TabsContent value="children" className="mt-4 space-y-3">
           <div className="flex items-center justify-start">
