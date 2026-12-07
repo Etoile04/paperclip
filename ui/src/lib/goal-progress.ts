@@ -7,8 +7,9 @@ import type { Goal, Issue, Project } from "@paperclipai/shared";
  * reach it through either. `buildGoalProgressTree` takes the organization's
  * cards, decides which belong to the goal, nests them the way their parent
  * links do, and rolls leaf counts up through every container. The rest reads
- * timestamps off those leaves (tempo, burn-up) or narrows the tree (filters).
- * Pure functions only; nothing here fetches or stores.
+ * timestamps off those leaves (tempo, burn-up), narrows the tree (filters), or
+ * looks at it from one of its nodes (deep trees). Pure functions only; nothing
+ * here fetches or stores.
  *
  * Counting rules, so every number on the tab agrees:
  *   - A card belongs to the goal when its goalId is the goal or one of its
@@ -569,4 +570,254 @@ export function countGoalProgressMatches(
   let total = 0;
   for (const root of tree.roots) total += walk(root);
   return { total, byContainer };
+}
+
+// ---------------------------------------------------------------------------
+// Deep trees
+// ---------------------------------------------------------------------------
+//
+// Cards can derive from one another dozens of levels deep — the fix for the fix
+// of a fix — and a row that steps a fixed distance in per level runs out of page
+// by the tenth. The overview picture and the deep rows both come down to
+// looking at the tree from one of its nodes.
+
+/** A row's step in from the left, per level, while every level still gets one. */
+export const GOAL_PROGRESS_INDENT_PX = 18;
+/** Levels that still get the full step. Past them the step shrinks and a row says its level. */
+export const GOAL_PROGRESS_INDENT_LEVELS = 8;
+const INDENT_TAIL_PX = 4;
+const INDENT_TAIL_LEVELS = 20;
+
+/**
+ * How far in a row sits, `depth` levels below the top: the full step per level
+ * up to GOAL_PROGRESS_INDENT_LEVELS, then a small one, so nesting stays visible
+ * as a stair without walking off the edge.
+ */
+export function goalProgressIndent(depth: number): number {
+  return (
+    Math.min(depth, GOAL_PROGRESS_INDENT_LEVELS) * GOAL_PROGRESS_INDENT_PX +
+    Math.min(Math.max(depth - GOAL_PROGRESS_INDENT_LEVELS, 0), INDENT_TAIL_LEVELS) * INDENT_TAIL_PX
+  );
+}
+
+/** The level a card is shown at: the top-level cards are level 1. */
+export function goalProgressLevel(depth: number): number {
+  return depth + 1;
+}
+
+export interface GoalProgressIndex {
+  nodeOf: Map<string, GoalProgressNode>;
+  parentOf: Map<string, GoalProgressNode | null>;
+  /** Levels below the top; a root sits at 0. */
+  depthOf: Map<string, number>;
+  /** Levels below the top of the deepest leaf; 0 when no card has children. */
+  maxDepth: number;
+  deepestId: string | null;
+}
+
+/** Lookup tables over a tree: each node, its parent, and how deep it sits. */
+export function indexGoalProgressTree(tree: Pick<GoalProgressTree, "roots">): GoalProgressIndex {
+  const nodeOf = new Map<string, GoalProgressNode>();
+  const parentOf = new Map<string, GoalProgressNode | null>();
+  const depthOf = new Map<string, number>();
+  let maxDepth = 0;
+  let deepestId: string | null = null;
+  const walk = (node: GoalProgressNode, parent: GoalProgressNode | null, depth: number): void => {
+    nodeOf.set(node.card.id, node);
+    parentOf.set(node.card.id, parent);
+    depthOf.set(node.card.id, depth);
+    if (node.children.length === 0 && depth > maxDepth) {
+      maxDepth = depth;
+      deepestId = node.card.id;
+    }
+    for (const child of node.children) walk(child, node, depth + 1);
+  };
+  for (const root of tree.roots) walk(root, null, 0);
+  return { nodeOf, parentOf, depthOf, maxDepth, deepestId };
+}
+
+/** The node's ancestors from the top down, the node itself last. An id outside the tree gives an empty path. */
+export function goalProgressPath(index: GoalProgressIndex, id: string): GoalProgressNode[] {
+  const path: GoalProgressNode[] = [];
+  for (let node = index.nodeOf.get(id) ?? null; node; node = index.parentOf.get(node.card.id) ?? null) {
+    path.unshift(node);
+  }
+  return path;
+}
+
+/** Ids of the node and of everything under it. */
+export function goalProgressBranch(index: GoalProgressIndex, id: string): Set<string> {
+  const ids = new Set<string>();
+  const stack: GoalProgressNode[] = [];
+  const start = index.nodeOf.get(id);
+  if (start) stack.push(start);
+  while (stack.length > 0) {
+    const node = stack.pop()!;
+    ids.add(node.card.id);
+    for (const child of node.children) stack.push(child);
+  }
+  return ids;
+}
+
+/** The part of a tree the rows read: the whole goal, or one branch of it. */
+export type GoalProgressBranch = Pick<GoalProgressTree, "roots" | "cards" | "leaves" | "tally">;
+
+/** The tree as seen from one of its nodes: that node becomes the root. */
+export function goalProgressBranchOf(node: GoalProgressNode): GoalProgressBranch {
+  const cards: GoalProgressCard[] = [];
+  const leaves: GoalProgressCard[] = [];
+  const walk = (at: GoalProgressNode): void => {
+    cards.push(at.card);
+    if (at.children.length === 0) leaves.push(at.card);
+    for (const child of at.children) walk(child);
+  };
+  walk(node);
+  return { roots: [node], cards, leaves, tally: node.tally };
+}
+
+/**
+ * The container a pick lands on: a card that is itself a branch, or the branch a
+ * leaf sits in. A top-level leaf picks nothing.
+ */
+export function goalProgressBranchRoot(index: GoalProgressIndex, id: string): GoalProgressNode | null {
+  const node = index.nodeOf.get(id);
+  if (!node) return null;
+  if (node.children.length > 0) return node;
+  return index.parentOf.get(node.card.id) ?? null;
+}
+
+/**
+ * The one container that carries this node's open work onward, when nothing
+ * else is left open beside it: the next link of a chain of fixes. `shown` names
+ * the children still in view — under a filter a chain runs on through a level
+ * whose open cards the filter hides.
+ */
+export function goalProgressOnward(
+  node: GoalProgressNode,
+  shown: (child: GoalProgressNode) => boolean = () => true,
+): GoalProgressNode | null {
+  let container: GoalProgressNode | null = null;
+  for (const child of node.children) {
+    if (!shown(child)) continue;
+    if (child.children.length === 0) {
+      if (isOpenGoalProgress(child.card.status)) return null;
+    } else if (container !== null) {
+      return null;
+    } else {
+      container = child;
+    }
+  }
+  return container;
+}
+
+/** The node and the chain it folds onto: itself, then each link onward. */
+export function goalProgressChain(
+  node: GoalProgressNode,
+  shown?: (child: GoalProgressNode) => boolean,
+): GoalProgressNode[] {
+  const chain = [node];
+  for (let at = goalProgressOnward(node, shown); at; at = goalProgressOnward(at, shown)) chain.push(at);
+  return chain;
+}
+
+/** Which containers show their children, and which chain nodes stand on a row of their own. */
+export interface GoalProgressExpansion {
+  open: Record<string, boolean>;
+  /** Chain nodes shown one level per row. Only "Expand all" sets this; otherwise a chain is one row. */
+  unfold: Set<string>;
+}
+
+/** Only the top-level cards open. */
+export function topGoalProgressExpansion(view: Pick<GoalProgressTree, "roots">): GoalProgressExpansion {
+  const open: Record<string, boolean> = {};
+  for (const root of view.roots) {
+    if (root.children.length > 0) open[root.card.id] = true;
+  }
+  return { open, unfold: new Set() };
+}
+
+/**
+ * Roots open, each onto what is still working under it: a root that is a chain
+ * opens onto the end of the chain — the levels in between stay one path line —
+ * and that end's first container child with open work opens too. The work is
+ * followed on only while it runs through another chain; a plain container
+ * shows its children one click away.
+ */
+export function initialGoalProgressExpansion(view: Pick<GoalProgressTree, "roots">): GoalProgressExpansion {
+  const { open, unfold } = topGoalProgressExpansion(view);
+  for (const root of view.roots) {
+    let at: GoalProgressNode | null = root;
+    while (at !== null) {
+      const chain = goalProgressChain(at);
+      const tail = chain[chain.length - 1]!;
+      if (chain.length > 1) open[tail.card.id] = true;
+      const next = tail.children.find(
+        (child) => child.children.length > 0 && openGoalProgress(child.tally) > 0,
+      );
+      if (!next) break;
+      open[next.card.id] = true;
+      at = goalProgressChain(next).length > 1 ? next : null;
+    }
+  }
+  return { open, unfold };
+}
+
+/** Every container open, and every chain shown one level per row. */
+export function allGoalProgressExpanded(view: Pick<GoalProgressTree, "roots">): GoalProgressExpansion {
+  const open: Record<string, boolean> = {};
+  const unfold = new Set<string>();
+  const walk = (node: GoalProgressNode): void => {
+    if (node.children.length === 0) return;
+    open[node.card.id] = true;
+    for (const member of goalProgressChain(node).slice(0, -1)) unfold.add(member.card.id);
+    for (const child of node.children) walk(child);
+  };
+  for (const root of view.roots) walk(root);
+  return { open, unfold };
+}
+
+export interface GoalProgressIcicleBlock {
+  id: string;
+  /** Where the block starts, and how wide it is, counted in leaves from the left. */
+  x: number;
+  w: number;
+  depth: number;
+}
+
+export interface GoalProgressIcicleLayout {
+  blocks: GoalProgressIcicleBlock[];
+  /** Leaves across the full width. */
+  total: number;
+  maxDepth: number;
+}
+
+/**
+ * One block per card for the overview picture: a band per level, a leaf one
+ * unit wide, a container as wide as the leaves under it and directly above them.
+ */
+export function layoutGoalProgressIcicle(tree: Pick<GoalProgressTree, "roots">): GoalProgressIcicleLayout {
+  const blocks: GoalProgressIcicleBlock[] = [];
+  let cursor = 0;
+  let maxDepth = 0;
+  // Returns where a node's span starts and how wide it is.
+  const place = (node: GoalProgressNode, depth: number): [number, number] => {
+    if (node.children.length === 0) {
+      const start = cursor;
+      cursor += 1;
+      maxDepth = Math.max(maxDepth, depth);
+      blocks.push({ id: node.card.id, x: start, w: 1, depth });
+      return [start, 1];
+    }
+    let first = -1;
+    let count = 0;
+    for (const child of node.children) {
+      const [start, span] = place(child, depth + 1);
+      if (first < 0) first = start;
+      count += span;
+    }
+    blocks.push({ id: node.card.id, x: first, w: count, depth });
+    return [first, count];
+  };
+  for (const root of tree.roots) place(root, 0);
+  return { blocks, total: Math.max(1, cursor), maxDepth };
 }

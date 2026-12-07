@@ -34,8 +34,14 @@ export const ATTENTION_LABEL: Record<Exclude<GoalProgressAttention, "none">, str
 export const NEEDS_YOU_HINT =
   "The app's own signals: a blocker that is waiting on nobody, or a review that has stalled.";
 
-function statusColor(status: GoalProgressStatus): string {
+/** The theme's colour for a status, as a CSS variable. */
+export function statusColor(status: GoalProgressStatus): string {
   return `var(${taskStatusVar[status] ?? taskStatusVarDefault})`;
+}
+
+/** "1 card", "3 cards". */
+export function cards(n: number): string {
+  return `${n} card${n === 1 ? "" : "s"}`;
 }
 
 function summary(tally: GoalProgressTally): string {

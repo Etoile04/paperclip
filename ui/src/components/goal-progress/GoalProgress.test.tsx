@@ -8,8 +8,11 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { IssueBlockerAttention } from "@paperclipai/shared";
 import {
   buildGoalProgressTree,
+  goalProgressBranchOf,
   goalProgressTempo,
+  indexGoalProgressTree,
   type GoalProgressIssueInput,
+  type GoalProgressNode,
 } from "@/lib/goal-progress";
 import { queryKeys } from "@/lib/queryKeys";
 import { GoalProgress, GoalProgressView } from "./GoalProgress";
@@ -30,9 +33,10 @@ vi.mock("@/api/issues", () => ({
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 const NOW = Date.UTC(2026, 11, 4, 12);
+const DAY = 86_400_000;
 
 function issue(id: string, overrides: Partial<GoalProgressIssueInput> = {}): GoalProgressIssueInput {
-  const at = new Date(NOW - 40 * 86_400_000);
+  const at = new Date(NOW - 40 * DAY);
   return {
     id,
     identifier: `NFM-${id.toUpperCase()}`,
@@ -68,6 +72,49 @@ function fixture(): GoalProgressIssueInput[] {
   ];
 }
 
+/** An epic with twelve fixes in a line, a finished note beside each, ending in a card in progress and a stuck one. */
+function deepFixture(): GoalProgressIssueInput[] {
+  const issues = [issue("epic", { projectId: "proj-1" })];
+  let parent = "epic";
+  for (let i = 0; i < 12; i += 1) {
+    issues.push(issue(`fix-${i}`, { parentId: parent, createdAt: new Date(NOW - (40 - i) * DAY) }));
+    issues.push(
+      issue(`note-${i}`, {
+        parentId: `fix-${i}`,
+        status: "done",
+        createdAt: new Date(NOW - (39 - i) * DAY),
+        completedAt: new Date(NOW - (39 - i) * DAY),
+      }),
+    );
+    parent = `fix-${i}`;
+  }
+  issues.push(
+    issue("wip", { parentId: parent, status: "in_progress", startedAt: new Date(NOW - 3 * DAY) }),
+    issue("stuck", {
+      parentId: parent,
+      status: "blocked",
+      blockerAttention: { state: "needs_attention" } as IssueBlockerAttention,
+    }),
+    issue("other", { projectId: "proj-1" }),
+    issue("other-card", {
+      parentId: "other",
+      status: "blocked",
+      blockerAttention: { state: "needs_attention" } as IssueBlockerAttention,
+    }),
+  );
+  return issues;
+}
+
+function stubResizeObserver() {
+  vi.stubGlobal(
+    "ResizeObserver",
+    class {
+      observe() {}
+      disconnect() {}
+    },
+  );
+}
+
 let root: Root | null = null;
 let container: HTMLDivElement | null = null;
 
@@ -81,6 +128,12 @@ async function render(element: ReactElement): Promise<HTMLElement> {
   return container;
 }
 
+async function rerender(element: ReactElement): Promise<void> {
+  await act(async () => {
+    root!.render(element);
+  });
+}
+
 /** Lets what the query scheduler deferred with a timer run inside act's scope. */
 async function settle(): Promise<void> {
   await act(async () => {
@@ -91,6 +144,13 @@ async function settle(): Promise<void> {
 async function click(element: HTMLElement): Promise<void> {
   await act(async () => {
     element.click();
+  });
+}
+
+/** A pointer event on any element, SVG blocks included, which have no `click()`. */
+async function fire(element: Element, type: "click" | "mouseover" | "mouseout"): Promise<void> {
+  await act(async () => {
+    element.dispatchEvent(new MouseEvent(type, { bubbles: true }));
   });
 }
 
@@ -113,13 +173,7 @@ afterEach(async () => {
 
 describe("GoalProgress", () => {
   it("shows the goal's cards, built from the organization's cached list", async () => {
-    vi.stubGlobal(
-      "ResizeObserver",
-      class {
-        observe() {}
-        disconnect() {}
-      },
-    );
+    stubResizeObserver();
     const queryClient = new QueryClient();
     queryClient.setQueryData(queryKeys.issues.goalProgress("company-1"), fixture());
 
@@ -144,13 +198,7 @@ describe("GoalProgress", () => {
   });
 
   it("asks for every page of the compact list with the blocker signal", async () => {
-    vi.stubGlobal(
-      "ResizeObserver",
-      class {
-        observe() {}
-        disconnect() {}
-      },
-    );
+    stubResizeObserver();
     listCompactMock.mockResolvedValue([]);
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
 
@@ -226,11 +274,210 @@ describe("GoalProgressRows", () => {
 });
 
 describe("GoalProgressView", () => {
+  const deepTree = () => buildGoalProgressTree(GOAL, [GOAL], PROJECTS, deepFixture());
+
+  function block(view: HTMLElement, id: string): Element {
+    const found = view.querySelector(`[data-block-id="${id}"]`);
+    if (!found) throw new Error(`No overview block ${id}`);
+    return found;
+  }
+
   it("explains the rule when no card reaches the goal", async () => {
     const view = await render(
       <GoalProgressView tree={buildGoalProgressTree(GOAL, [GOAL], PROJECTS, [])} />,
     );
     expect(view.textContent).toContain("No cards reach this goal yet.");
     expect(view.textContent).toContain("belongs to no goal");
+  });
+
+  it("draws a block per card over the rows and says how deep the cards go", async () => {
+    stubResizeObserver();
+    const view = await render(<GoalProgressView tree={deepTree()} />);
+
+    for (const id of ["epic", "fix-0", "fix-11", "wip", "other", "other-card"]) block(view, id);
+    expect(view.querySelectorAll("[data-block-id]").length).toBe(12 * 2 + 1 + 2 + 2);
+    expect(view.textContent).toContain("The deepest card sits at level 14.");
+    expect(view.textContent).toContain("⋯9 levels⋯");
+  });
+
+  it("draws no picture over a flat tree", async () => {
+    stubResizeObserver();
+    const view = await render(
+      <GoalProgressView tree={buildGoalProgressTree(GOAL, [GOAL], PROJECTS, [issue("lone", { goalId: "goal-1" })])} />,
+    );
+    expect(view.querySelector("[data-block-id]")).toBeNull();
+    expect(view.textContent).toContain("NFM-LONE");
+  });
+
+  it("roots the rows at the branch of a clicked block, pins the path, and comes back whole", async () => {
+    stubResizeObserver();
+    const view = await render(<GoalProgressView tree={deepTree()} />);
+
+    await fire(block(view, "other"), "click");
+
+    expect(view.querySelector('a[href="/issues/NFM-OTHER-CARD"]')).not.toBeNull();
+    expect(view.textContent).not.toContain("9 levels");
+    expect(view.textContent).not.toContain("NFM-WIP");
+    expect(block(view, "other").querySelector('rect[stroke-width="2"]')).not.toBeNull();
+    const path = view.textContent ?? "";
+    expect(path).toContain("Path");
+    expect(path).toContain("Whole goal");
+    expect(path).toContain("Card other");
+
+    await click(buttonStartingWith(view, "Whole goal"));
+
+    expect(view.textContent).toContain("⋯9 levels⋯");
+    expect(view.textContent).toContain("NFM-WIP");
+    expect(view.textContent).not.toContain("Whole goal");
+  });
+
+  it("roots the rows at the branch a clicked card sits in", async () => {
+    stubResizeObserver();
+    const view = await render(<GoalProgressView tree={deepTree()} />);
+
+    await fire(block(view, "wip"), "click");
+
+    // The rows start at the container the card sits in, the end of the chain: no path line, just its cards.
+    expect(view.querySelector('a[href="/issues/NFM-OTHER-CARD"]')).toBeNull();
+    expect(view.textContent).not.toContain("to L13");
+    expect(view.textContent).toContain("Card epic");
+    expect(block(view, "fix-11").querySelector('rect[stroke-width="2"]')).not.toBeNull();
+  });
+
+  it("lights the path down to the block under the pointer, and names it below the picture", async () => {
+    stubResizeObserver();
+    const view = await render(<GoalProgressView tree={deepTree()} />);
+
+    await fire(block(view, "wip"), "mouseover");
+
+    expect(block(view, "wip").getAttribute("opacity")).toBe("1");
+    expect(block(view, "fix-5").getAttribute("opacity")).toBe("1");
+    expect(block(view, "other").getAttribute("opacity")).toBe("0.22");
+    expect(view.textContent).toContain("L14");
+    expect(view.textContent).toContain("under Card epic › Card fix-0 ⋯ 9 levels ⋯ Card fix-10 › Card fix-11");
+
+    await fire(block(view, "wip"), "mouseout");
+
+    expect(block(view, "other").getAttribute("opacity")).toBe("1");
+    expect(view.textContent).not.toContain("under Card epic");
+  });
+});
+
+describe("GoalProgressRows: deep chains", () => {
+  const tree = () => buildGoalProgressTree(GOAL, [GOAL], PROJECTS, deepFixture());
+  const nodeOf = (built: ReturnType<typeof tree>, id: string): GoalProgressNode => {
+    const found = indexGoalProgressTree(built).nodeOf.get(id);
+    if (!found) throw new Error(`No node ${id}`);
+    return found;
+  };
+
+  it("folds a chain of fixes into one path line with the cards at its end below", async () => {
+    stubResizeObserver();
+    const whole = tree();
+    const view = await render(
+      <GoalProgressRows tree={whole} tempo={goalProgressTempo(whole.leaves, NOW)} now={NOW} />,
+    );
+
+    const text = view.textContent ?? "";
+    expect(text).toContain("⋯9 levels⋯");
+    expect(text).toContain("to L13");
+    // The notes beside the inner levels; the one beside the chain's end is a row of its own.
+    expect(text).toContain("+11 finished");
+    expect(view.querySelector('a[href="/issues/NFM-FIX-5"]')).toBeNull();
+    expect(view.querySelector('a[href="/issues/NFM-FIX-11"]')).not.toBeNull();
+    // Opened onto the chain's end.
+    expect(view.querySelector('a[href="/issues/NFM-WIP"]')).not.toBeNull();
+    expect(view.querySelector('button[aria-label="Collapse NFM-EPIC"]')).not.toBeNull();
+  });
+
+  it("lays the chain out one level per row on request, each saying its level, and folds it back from any of them", async () => {
+    stubResizeObserver();
+    const whole = tree();
+    const view = await render(
+      <GoalProgressRows tree={whole} tempo={goalProgressTempo(whole.leaves, NOW)} now={NOW} />,
+    );
+
+    await click(buttonStartingWith(view, "Expand all"));
+
+    expect(view.querySelector('a[href="/issues/NFM-FIX-5"]')).not.toBeNull();
+    expect(view.textContent).toContain("L10");
+    expect(view.textContent).not.toContain("9 levels");
+
+    await click(view.querySelector<HTMLButtonElement>('button[aria-label="Collapse NFM-FIX-5"]')!);
+
+    expect(view.querySelector('a[href="/issues/NFM-FIX-5"]')).toBeNull();
+    expect(view.textContent).toContain("⋯9 levels⋯");
+  });
+
+  it("offers each container as the branch to show", async () => {
+    stubResizeObserver();
+    const whole = tree();
+    const show = vi.fn();
+    const view = await render(
+      <GoalProgressRows
+        tree={whole}
+        tempo={goalProgressTempo(whole.leaves, NOW)}
+        now={NOW}
+        onShowBranch={show}
+      />,
+    );
+
+    await click(view.querySelector<HTMLButtonElement>('button[aria-label="Only this branch: Card other"]')!);
+
+    expect(show).toHaveBeenCalledWith("other");
+  });
+
+  it("counts the chips over the branch on show", async () => {
+    stubResizeObserver();
+    const whole = tree();
+    const tempo = goalProgressTempo(whole.leaves, NOW);
+    const view = await render(
+      <GoalProgressRows tree={goalProgressBranchOf(nodeOf(whole, "epic"))} tempo={tempo} now={NOW} viewRootId="epic" />,
+    );
+
+    expect(buttonStartingWith(view, "Needs you").textContent).toBe("Needs you1");
+    expect(view.querySelector('a[href="/issues/NFM-STUCK"]')).not.toBeNull();
+    expect(view.querySelector('a[href="/issues/NFM-OTHER-CARD"]')).toBeNull();
+  });
+
+  it("says a chain's level the same way whichever branch is on show", async () => {
+    stubResizeObserver();
+    const whole = tree();
+    const tempo = goalProgressTempo(whole.leaves, NOW);
+    // Rooted at fix-5: the chain left is seven cards long, and still ends at level 13.
+    const view = await render(
+      <GoalProgressRows
+        tree={goalProgressBranchOf(nodeOf(whole, "fix-5"))}
+        tempo={tempo}
+        now={NOW}
+        viewRootId="fix-5"
+        rootLevel={7}
+      />,
+    );
+
+    expect(view.textContent).toContain("⋯3 levels⋯");
+    expect(view.textContent).toContain("to L13");
+  });
+
+  it("keeps each view's expansion, so coming back to a branch finds it as left", async () => {
+    stubResizeObserver();
+    const whole = tree();
+    const tempo = goalProgressTempo(whole.leaves, NOW);
+    const view = await render(<GoalProgressRows tree={whole} tempo={tempo} now={NOW} />);
+
+    await click(view.querySelector<HTMLButtonElement>('button[aria-label="Collapse NFM-OTHER"]')!);
+
+    await rerender(
+      <GoalProgressRows
+        tree={goalProgressBranchOf(nodeOf(whole, "epic"))}
+        tempo={tempo}
+        now={NOW}
+        viewRootId="epic"
+      />,
+    );
+    expect(view.textContent).toContain("⋯9 levels⋯");
+
+    await rerender(<GoalProgressRows tree={whole} tempo={tempo} now={NOW} />);
+    expect(view.querySelector('button[aria-label="Expand NFM-OTHER"]')).not.toBeNull();
   });
 });

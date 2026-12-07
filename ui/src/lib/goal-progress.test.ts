@@ -7,18 +7,33 @@ import type {
   Project,
 } from "@paperclipai/shared";
 import {
+  GOAL_PROGRESS_INDENT_PX,
+  allGoalProgressExpanded,
   buildGoalProgressTree,
   countGoalProgressMatches,
   donePercentGoalProgress,
+  goalProgressBranch,
+  goalProgressBranchOf,
+  goalProgressBranchRoot,
   goalProgressBurnup,
   goalProgressContainerIds,
   goalProgressDoneAt,
+  goalProgressIndent,
   goalProgressLabel,
   goalProgressMatchingLeaves,
+  goalProgressOnward,
+  goalProgressPath,
   goalProgressTempo,
+  goalProgressChain,
+  indexGoalProgressTree,
+  initialGoalProgressExpansion,
+  layoutGoalProgressIcicle,
   toGoalProgressCard,
+  topGoalProgressExpansion,
   totalGoalProgress,
   type GoalProgressIssueInput,
+  type GoalProgressNode,
+  type GoalProgressTree,
 } from "./goal-progress";
 
 const DAY = 86_400_000;
@@ -427,5 +442,196 @@ describe("filters", () => {
     expect(total).toBe(2);
     expect(byContainer.get("epic")).toBe(1);
     expect(byContainer.has("finished")).toBe(false);
+  });
+});
+
+// Deep trees
+
+/** `length` fixes in a line, each with a finished note beside it; the last one holds the open cards. */
+function fixChain(length: number, open: string[] = ["wip"]): GoalProgressIssueInput[] {
+  const issues: GoalProgressIssueInput[] = [];
+  let parent = "epic";
+  for (let i = 0; i < length; i += 1) {
+    const id = `fix-${i}`;
+    issues.push(issue(id, { parentId: parent, createdAt: ago(90 - i) }));
+    issues.push(issue(`${id}-note`, { parentId: id, status: "done", createdAt: ago(80 - i) }));
+    parent = id;
+  }
+  for (const id of open) issues.push(issue(id, { parentId: parent }));
+  return [issue("epic", { projectId: "proj" }), ...issues];
+}
+
+/** A node of a tree, by card id. */
+const node = (tree: Pick<GoalProgressTree, "roots">, id: string): GoalProgressNode => {
+  const found = indexGoalProgressTree(tree).nodeOf.get(id);
+  if (!found) throw new Error(`No node ${id}`);
+  return found;
+};
+
+describe("deep trees", () => {
+  it("keeps a full step per level up to eight, then a small one, and stops", () => {
+    expect(goalProgressIndent(0)).toBe(0);
+    expect(goalProgressIndent(8)).toBe(8 * GOAL_PROGRESS_INDENT_PX);
+    expect(goalProgressIndent(9)).toBe(8 * GOAL_PROGRESS_INDENT_PX + 4);
+    expect(goalProgressIndent(28)).toBe(8 * GOAL_PROGRESS_INDENT_PX + 20 * 4);
+    expect(goalProgressIndent(60)).toBe(goalProgressIndent(28));
+  });
+
+  it("indexes every node with its parent and depth", () => {
+    const tree = build(fixChain(3));
+    const index = indexGoalProgressTree(tree);
+    expect(index.maxDepth).toBe(4);
+    expect(index.deepestId).toBe("wip");
+    expect(index.depthOf.get("epic")).toBe(0);
+    expect(index.depthOf.get("fix-1")).toBe(2);
+    expect(index.parentOf.get("fix-1")?.card.id).toBe("fix-0");
+    expect(index.parentOf.get("epic")).toBeNull();
+    expect(index.nodeOf.get("wip")?.card.id).toBe("wip");
+  });
+
+  it("finds nothing deep in a flat tree", () => {
+    const index = indexGoalProgressTree(build([issue("a"), issue("b")]));
+    expect(index.maxDepth).toBe(0);
+    expect(index.deepestId).toBeNull();
+  });
+
+  it("walks a path from the top down to the node", () => {
+    const index = indexGoalProgressTree(build(fixChain(3)));
+    expect(goalProgressPath(index, "fix-2").map((at) => at.card.id)).toEqual([
+      "epic",
+      "fix-0",
+      "fix-1",
+      "fix-2",
+    ]);
+    expect(goalProgressPath(index, "nowhere")).toEqual([]);
+  });
+
+  it("names a node's whole branch", () => {
+    const index = indexGoalProgressTree(build(fixChain(2, ["wip", "wip-2"])));
+    expect([...goalProgressBranch(index, "fix-1")].sort()).toEqual(["fix-1", "fix-1-note", "wip", "wip-2"]);
+    expect(goalProgressBranch(index, "nowhere").size).toBe(0);
+  });
+
+  it("shows the tree from one of its nodes", () => {
+    const tree = build(fixChain(3));
+    const view = goalProgressBranchOf(node(tree, "fix-1"));
+    expect(view.roots.map((root) => root.card.id)).toEqual(["fix-1"]);
+    // Children read oldest first, so the open card (created with the chain's first fix) leads.
+    expect(ids(view.leaves)).toEqual(["wip", "fix-2-note", "fix-1-note"]);
+    expect(ids(view.cards)).toEqual(["fix-1", "fix-2", "wip", "fix-2-note", "fix-1-note"]);
+    expect(view.tally).toBe(node(tree, "fix-1").tally);
+  });
+
+  it("lands a pick on a branch: a container itself, a leaf's parent, nothing for a top-level leaf", () => {
+    const index = indexGoalProgressTree(build([...fixChain(2), issue("lone", { goalId: "goal" })]));
+    expect(goalProgressBranchRoot(index, "fix-1")?.card.id).toBe("fix-1");
+    expect(goalProgressBranchRoot(index, "wip")?.card.id).toBe("fix-1");
+    expect(goalProgressBranchRoot(index, "lone")).toBeNull();
+    expect(goalProgressBranchRoot(index, "nowhere")).toBeNull();
+  });
+
+  it("follows a chain of fixes past the finished cards beside it", () => {
+    const tree = build(fixChain(3));
+    const epic = node(tree, "epic");
+    expect(goalProgressOnward(epic)?.card.id).toBe("fix-0");
+    expect(goalProgressChain(epic).map((at) => at.card.id)).toEqual(["epic", "fix-0", "fix-1", "fix-2"]);
+    expect(goalProgressChain(node(tree, "fix-2")).map((at) => at.card.id)).toEqual(["fix-2"]);
+  });
+
+  it("stops the chain where open work sits beside the next fix", () => {
+    const tree = build([...fixChain(2), issue("side", { parentId: "fix-0" })]);
+    expect(goalProgressChain(node(tree, "epic")).map((at) => at.card.id)).toEqual(["epic", "fix-0"]);
+  });
+
+  it("stops the chain where the work splits in two", () => {
+    const tree = build([...fixChain(2), issue("fork", { parentId: "fix-0" }), issue("under-fork", { parentId: "fork" })]);
+    expect(goalProgressChain(node(tree, "fix-0")).map((at) => at.card.id)).toEqual(["fix-0"]);
+    expect(goalProgressChain(node(tree, "epic")).map((at) => at.card.id)).toEqual(["epic", "fix-0"]);
+  });
+
+  it("runs the chain on through open cards a filter hides", () => {
+    const tree = build([...fixChain(2), issue("side", { parentId: "fix-0" })]);
+    const epic = node(tree, "epic");
+    const shown = (child: GoalProgressNode) => child.card.id !== "side";
+    expect(goalProgressChain(epic, shown).map((at) => at.card.id)).toEqual(["epic", "fix-0", "fix-1"]);
+  });
+
+  it("opens each root onto the end of its chain, and onto the first branch under that end with open work", () => {
+    const tree = build([
+      ...fixChain(3, []),
+      issue("settled", { parentId: "fix-2", status: "done" }),
+      issue("settled-note", { parentId: "settled", status: "done" }),
+      issue("live", { parentId: "fix-2" }),
+      issue("live-note", { parentId: "live" }),
+      issue("other-epic", { projectId: "proj" }),
+      issue("other-note", { parentId: "other-epic" }),
+    ]);
+    expect(initialGoalProgressExpansion(tree).open).toEqual({
+      epic: true,
+      "fix-2": true,
+      live: true,
+      "other-epic": true,
+    });
+    expect(initialGoalProgressExpansion(tree).unfold.size).toBe(0);
+  });
+
+  it("follows the work through a chain under a plain container, and stops at the next plain one", () => {
+    // epic › (a card beside) fix-0 › fix-1 › end › leaf: fix-0 to end is one chain, and it opens onto its end.
+    const tree = build([
+      issue("epic", { projectId: "proj" }),
+      issue("card", { parentId: "epic" }),
+      issue("fix-0", { parentId: "epic" }),
+      issue("fix-1", { parentId: "fix-0" }),
+      issue("end", { parentId: "fix-1" }),
+      issue("leaf", { parentId: "end" }),
+    ]);
+    expect(initialGoalProgressExpansion(tree).open).toEqual({
+      epic: true,
+      "fix-0": true,
+      end: true,
+    });
+  });
+
+  it("opens only the top when asked", () => {
+    const expansion = topGoalProgressExpansion(build([...fixChain(2), issue("lone", { goalId: "goal" })]));
+    expect(expansion.open).toEqual({ epic: true });
+  });
+
+  it("opens everything and lays every chain out one level per row", () => {
+    const tree = build(fixChain(3));
+    const { open, unfold } = allGoalProgressExpanded(tree);
+    expect(Object.keys(open).sort()).toEqual(["epic", "fix-0", "fix-1", "fix-2"]);
+    expect([...unfold].sort()).toEqual(["epic", "fix-0", "fix-1"]);
+  });
+});
+
+describe("layoutGoalProgressIcicle", () => {
+  it("lays a leaf as one unit and a container as wide as the leaves under it, in a band per level", () => {
+    const { blocks, total, maxDepth } = layoutGoalProgressIcicle(build(fixChain(3)));
+    expect(total).toBe(4);
+    expect(maxDepth).toBe(4);
+    const byId = new Map(blocks.map((block) => [block.id, block]));
+    // Leaves sit oldest first: the open card under the last fix, then the notes back up the chain.
+    expect(byId.get("epic")).toEqual({ id: "epic", x: 0, w: 4, depth: 0 });
+    expect(byId.get("fix-2")).toEqual({ id: "fix-2", x: 0, w: 2, depth: 3 });
+    expect(byId.get("fix-1")).toEqual({ id: "fix-1", x: 0, w: 3, depth: 2 });
+    expect(byId.get("wip")).toEqual({ id: "wip", x: 0, w: 1, depth: 4 });
+    expect(byId.get("fix-0-note")).toEqual({ id: "fix-0-note", x: 3, w: 1, depth: 2 });
+  });
+
+  it("lays the roots one after another", () => {
+    const { blocks, total } = layoutGoalProgressIcicle(
+      build([issue("a", { goalId: "goal" }), issue("b", { goalId: "goal" }), issue("c", { goalId: "goal" })]),
+    );
+    expect(total).toBe(3);
+    expect(blocks.map((block) => [block.id, block.x, block.w])).toEqual([
+      ["a", 0, 1],
+      ["b", 1, 1],
+      ["c", 2, 1],
+    ]);
+  });
+
+  it("counts nothing in an empty tree as one unit", () => {
+    expect(layoutGoalProgressIcicle(build([]))).toEqual({ blocks: [], total: 1, maxDepth: 0 });
   });
 });

@@ -1,12 +1,13 @@
 // Burn-up: one line for scope, one for finished, read off the cards' own
 // timestamps, plus the four numbers that say how the goal is moving.
-import { useEffect, useRef, useState } from "react";
+import { useState } from "react";
 import { ChevronDown } from "lucide-react";
 import {
   GOAL_PROGRESS_MIN_AGING_SAMPLES,
   type GoalProgressBurnup,
   type GoalProgressTempo,
 } from "@/lib/goal-progress";
+import { useElementWidth } from "@/hooks/useElementWidth";
 
 const LABEL_W = 36;
 const PAD_X = 12;
@@ -16,10 +17,12 @@ const DAY_MS = 86_400_000;
 interface BurnupProps {
   stats: GoalProgressTempo;
   series: GoalProgressBurnup;
+  /** Whether the chart starts laid out; the four numbers show either way. */
+  defaultOpen?: boolean;
 }
 
-export function GoalProgressBurnup({ stats, series }: BurnupProps) {
-  const [open, setOpen] = useState(true);
+export function GoalProgressBurnup({ stats, series, defaultOpen = true }: BurnupProps) {
+  const [open, setOpen] = useState(defaultOpen);
   const { ref, width } = useElementWidth<HTMLElement>();
 
   const { start, end, points } = series;
@@ -155,19 +158,4 @@ function Stat({ label, value, hint }: { label: string; value: string; hint?: str
 function formatDate(t: number): string {
   const date = new Date(t);
   return `${date.getMonth() + 1}/${date.getDate()}`;
-}
-
-function useElementWidth<T extends HTMLElement>() {
-  const ref = useRef<T>(null);
-  const [width, setWidth] = useState(0);
-  useEffect(() => {
-    const element = ref.current;
-    if (!element) return;
-    const update = () => setWidth(element.clientWidth);
-    update();
-    const observer = new ResizeObserver(update);
-    observer.observe(element);
-    return () => observer.disconnect();
-  }, []);
-  return { ref, width };
 }
