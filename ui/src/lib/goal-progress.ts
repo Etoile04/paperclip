@@ -5,16 +5,20 @@ import type { Goal, Issue, Project } from "@paperclipai/shared";
  *
  * A goal owns no cards of its own: it links to sub-goals and projects, and cards
  * reach it through either. `buildGoalProgressTree` takes the organization's
- * cards, decides which belong to the goal, nests them the way their parent
- * links do, and rolls leaf counts up through every container. The rest reads
+ * cards, decides which belong to the goal, nests them the way cards derive from
+ * one another, and rolls leaf counts up through every container. The rest reads
  * timestamps off those leaves (tempo, burn-up), narrows the tree (filters), or
  * looks at it from one of its nodes (deep trees). Pure functions only; nothing
  * here fetches or stores.
  *
  * Counting rules, so every number on the tab agrees:
  *   - A card belongs to the goal when its goalId is the goal or one of its
- *     sub-goals, when it sits in a project linked to them, or when its parent
- *     chain reaches such a card.
+ *     sub-goals, when it sits in a project linked to them, or when the chain of
+ *     cards it hangs under reaches such a card.
+ *   - A card hangs under the card it was created from — the card the run that
+ *     made it was working on — and under its parent only when no run created it
+ *     from a card. Derivation comes first: a fix filed under an epic but made
+ *     while working on another card belongs with that other card.
  *   - Only leaves count. A card with children is a container: it rolls up its
  *     leaves and adds nothing of its own.
  *   - "done" means status "done". A cancelled leaf leaves the denominator.
@@ -51,6 +55,9 @@ type AsArrived<T> = T extends Date ? Date | string : T;
  */
 export type GoalProgressIssueInput = {
   [K in keyof GoalProgressIssueFields]: AsArrived<GoalProgressIssueFields[K]>;
+} & {
+  /** The server adds it to the list only when asked for (`includeCreationSource`). */
+  createdFromIssueId?: string | null;
 };
 
 export interface GoalProgressCard {
@@ -61,6 +68,8 @@ export interface GoalProgressCard {
   status: GoalProgressStatus;
   /** The link as stored; the tree decides which links it honours. */
   parentId: string | null;
+  /** The card the run that made this one was working on, where there was one; null otherwise. */
+  createdFromId: string | null;
   /** Epoch ms. */
   createdAt: number;
   startedAt: number | null;
@@ -177,6 +186,7 @@ export function toGoalProgressCard(issue: GoalProgressIssueInput): GoalProgressC
     title: issue.title,
     status: issue.status,
     parentId: issue.parentId,
+    createdFromId: issue.createdFromIssueId ?? null,
     createdAt: toMs(issue.createdAt) ?? 0,
     startedAt: toMs(issue.startedAt),
     completedAt: toMs(issue.completedAt),
@@ -256,31 +266,46 @@ export function buildGoalProgressTree(
     }
   }
 
-  // ...and everything below a direct member joins through its parent chain.
-  const storedKids = new Map<string, string[]>();
-  for (const card of cards.values()) {
-    if (card.parentId !== null) push(storedKids, card.parentId, card.id);
+  // The card each card hangs under: the one it was created from when a run
+  // created it from a card, else its parent. A link to the card itself, or to a
+  // card the list does not have, counts as none.
+  const hangsUnder = new Map<string, string | null>();
+  for (const [id, card] of cards) {
+    const createdFrom = card.createdFromId;
+    const link =
+      createdFrom !== null && createdFrom !== id && cards.has(createdFrom)
+        ? createdFrom
+        : card.parentId !== null && card.parentId !== id && cards.has(card.parentId)
+          ? card.parentId
+          : null;
+    hangsUnder.set(id, link);
   }
+  const kidsOfLink = new Map<string, string[]>();
+  for (const [id, link] of hangsUnder) {
+    if (link !== null) push(kidsOfLink, link, id);
+  }
+
+  // ...and everything below a direct member joins through that link.
   const members = new Set<string>(direct);
   const queue = [...direct];
   while (queue.length > 0) {
     const id = queue.pop()!;
-    for (const kid of storedKids.get(id) ?? []) {
+    for (const kid of kidsOfLink.get(id) ?? []) {
       if (members.has(kid)) continue;
       members.add(kid);
       queue.push(kid);
     }
   }
 
-  // A parent link counts only when it names another member. Self-links and
-  // links out of the tree make the card a root instead of dropping it.
+  // A link counts in the tree only when it names another member. A link to a
+  // card outside the goal makes the card a root instead of dropping it.
   const parentOf = new Map<string, string | null>();
   const kids = new Map<string, string[]>();
   for (const id of members) {
-    const { parentId } = cards.get(id)!;
-    const link = parentId !== null && parentId !== id && members.has(parentId) ? parentId : null;
-    parentOf.set(id, link);
-    if (link !== null) push(kids, link, id);
+    const link = hangsUnder.get(id) ?? null;
+    const within = link !== null && members.has(link) ? link : null;
+    parentOf.set(id, within);
+    if (within !== null) push(kids, within, id);
   }
 
   // A loop of parent links has no root, so nothing in or under it is reachable.

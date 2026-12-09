@@ -33,7 +33,8 @@ import { GoalProgressRows } from "./GoalProgressRows";
  * Every card of the organization, a page at a time. The list endpoint has no
  * goal filter, so which cards belong to a goal is decided in the browser, from
  * the whole set. The compact view carries the two attention signals this tab
- * reads; ask for the blocked relations or the blocker signal is left out.
+ * reads; ask for the blocked relations or the blocker signal is left out. The
+ * card each card was created from is not on the list unless asked for.
  */
 async function listOrganizationCards(companyId: string, signal: AbortSignal): Promise<CompactIssue[]> {
   const pageSize = 500;
@@ -42,7 +43,14 @@ async function listOrganizationCards(companyId: string, signal: AbortSignal): Pr
   for (;;) {
     const page = await issuesApi.listCompact(
       companyId,
-      { includeBlockedBy: true, limit: pageSize, sortField: "id", sortDir: "asc", afterId },
+      {
+        includeBlockedBy: true,
+        includeCreationSource: true,
+        limit: pageSize,
+        sortField: "id",
+        sortDir: "asc",
+        afterId,
+      },
       { signal },
     );
     for (const issue of page) cards.set(issue.id, issue);
@@ -134,8 +142,9 @@ export function GoalProgressView({ tree }: { tree: GoalProgressTree }) {
       />
       <p className="text-xs text-muted-foreground">
         {cards(tree.leaves.length)} under this goal: {tree.viaGoal} reached through a goal link,{" "}
-        {tree.viaProject} through a linked project. A card with sub-tasks only rolls them up;
-        cancelled cards leave the rate.
+        {tree.viaProject} through a linked project. A card hangs under the card it was created from,
+        or under its parent when no run created it from a card. A card with sub-tasks only rolls
+        them up; cancelled cards leave the rate.
         {index.maxDepth > 0 && ` The deepest card sits at level ${index.maxDepth}.`}
       </p>
       <GoalProgressBurnup stats={tempo} series={burnup} defaultOpen={false} />
@@ -257,7 +266,8 @@ function EmptyTree() {
       <p>No cards reach this goal yet.</p>
       <p className="mt-1">
         A card counts when its goal is this goal or a sub-goal, when it sits in a project linked to
-        them, or when it sits under such a card. A card in none of those places belongs to no goal.
+        them, or when it hangs under such a card — under the card it was created from, or its
+        parent. A card in none of those places belongs to no goal.
       </p>
     </div>
   );

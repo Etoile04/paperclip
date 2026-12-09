@@ -102,6 +102,8 @@ export type IssueListFilters = {
   includeBlockedBy?: boolean;
   includeBlockedInboxAttention?: boolean;
   includeLiveDescendantSummary?: boolean;
+  /** Adds `createdFromIssueId` to each row: the card the run that made it was working on, where there is one. */
+  includeCreationSource?: boolean;
   hasPlanDocument?: boolean;
   q?: string;
   limit?: number;
@@ -146,6 +148,8 @@ function issueListSearchParams(filters?: IssueListFilters) {
     params.set("includeBlockedInboxAttention", "true");
   if (filters?.includeLiveDescendantSummary)
     params.set("includeLiveDescendantSummary", "true");
+  if (filters?.includeCreationSource)
+    params.set("includeCreationSource", "true");
   if (filters?.hasPlanDocument !== undefined) {
     params.set("hasPlanDocument", filters.hasPlanDocument ? "true" : "false");
   }

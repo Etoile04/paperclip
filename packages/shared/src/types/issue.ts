@@ -920,6 +920,12 @@ export type CompactIssue = Pick<
   blockedInboxAttention?: IssueBlockedInboxAttention | null;
   scheduledRetry?: IssueScheduledRetry | null;
   liveDescendantCount?: number;
+  /**
+   * The card the run that created this one was working on, where a run created
+   * it and that card is of the same company. Only present when asked for
+   * (`includeCreationSource`); null when the card was created from no card.
+   */
+  createdFromIssueId?: string | null;
   myLastTouchAt?: Date | null;
   lastExternalCommentAt?: Date | null;
   lastActivityAt?: Date | null;

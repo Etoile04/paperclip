@@ -212,6 +212,17 @@ describe("issuesApi.list", () => {
     );
   });
 
+  it("passes the creation source opt-in through to the company issues endpoint", async () => {
+    await issuesApi.listCompact("company-1", {
+      includeCreationSource: true,
+      limit: 25,
+    });
+
+    expect(mockApi.get).toHaveBeenCalledWith(
+      "/companies/company-1/issues?includeCreationSource=true&limit=25&view=compact",
+    );
+  });
+
   it("posts recovery action resolution to the source issue endpoint", async () => {
     await issuesApi.resolveRecoveryAction("issue-1", {
       actionId: "00000000-0000-0000-0000-0000000000aa",

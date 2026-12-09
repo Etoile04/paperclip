@@ -247,6 +247,84 @@ describe("buildGoalProgressTree: parent links", () => {
   });
 });
 
+describe("buildGoalProgressTree: derivation links", () => {
+  // An epic in the goal, and a card no goal claims.
+  const fixture = () => [
+    issue("epic", { projectId: "proj", createdAt: ago(40) }),
+    issue("outside", { createdAt: ago(40) }),
+  ];
+  const childIds = (nodes: ReadonlyArray<GoalProgressNode>) => nodes.map((node) => node.card.id);
+
+  it("hangs a card under the card it was created from, ahead of the parent it was filed under", () => {
+    const tree = build([
+      ...fixture(),
+      issue("fix", { parentId: "epic", createdAt: ago(20) }),
+      // Filed under the epic, but made while working on the fix.
+      issue("follow-up", { parentId: "epic", createdFromIssueId: "fix", createdAt: ago(10) }),
+    ]);
+    const [epic] = tree.roots;
+    expect(childIds(epic!.children)).toEqual(["fix"]);
+    expect(childIds(epic!.children[0]!.children)).toEqual(["follow-up"]);
+    expect(tree.viaProject).toBe(1);
+  });
+
+  it("keeps a card under its parent when no run created it from a card", () => {
+    const tree = build([
+      ...fixture(),
+      issue("manual", { parentId: "epic" }),
+      issue("plain", { parentId: "epic", createdFromIssueId: null }),
+    ]);
+    const [epic] = tree.roots;
+    expect(childIds(epic!.children)).toEqual(["manual", "plain"]);
+  });
+
+  it("falls back to the parent when the card it was created from is not in the list", () => {
+    const tree = build([
+      ...fixture(),
+      issue("orphan", { parentId: "epic", createdFromIssueId: "gone" }),
+    ]);
+    const [epic] = tree.roots;
+    expect(childIds(epic!.children)).toEqual(["orphan"]);
+  });
+
+  it("takes a card that reaches the goal only through the card it was created from", () => {
+    // No parent and no goal of its own: it belongs to the goal because the fix under the epic made it.
+    const tree = build([
+      ...fixture(),
+      issue("fix", { parentId: "epic", createdAt: ago(20) }),
+      issue("spawn", { createdFromIssueId: "fix", createdAt: ago(10) }),
+    ]);
+    expect(ids(tree.cards)).toEqual(["epic", "fix", "spawn"]);
+    const [epic] = tree.roots;
+    expect(childIds(epic!.children[0]!.children)).toEqual(["spawn"]);
+    expect(tree.leaves.map((leaf) => leaf.id)).toEqual(["spawn"]);
+  });
+
+  it("leaves a card with the card it was created from, when that sits outside the goal", () => {
+    // Filed under the epic, but made while working on a card no goal claims.
+    const tree = build([...fixture(), issue("stray", { parentId: "epic", createdFromIssueId: "outside" })]);
+    expect(ids(tree.cards)).toEqual(["epic"]);
+    expect(tree.roots[0]!.children).toEqual([]);
+  });
+
+  it("keeps every card of a loop between a creation link and a parent link visible", () => {
+    // "a" was made from "b", and "b" is filed under "a".
+    const tree = build([
+      issue("a", { goalId: "goal", createdFromIssueId: "b", createdAt: ago(20) }),
+      issue("b", { parentId: "a", createdAt: ago(10) }),
+    ]);
+    expect(ids(tree.cards)).toEqual(["a", "b"]);
+    expect(childIds(tree.roots)).toEqual(["a"]);
+    expect(childIds(tree.roots[0]!.children)).toEqual(["b"]);
+  });
+
+  it("carries the card it was created from onto the card, or null when there is none", () => {
+    expect(toGoalProgressCard(issue("x", { createdFromIssueId: "y" })).createdFromId).toBe("y");
+    expect(toGoalProgressCard(issue("x")).createdFromId).toBeNull();
+    expect(toGoalProgressCard(issue("x", { createdFromIssueId: null })).createdFromId).toBeNull();
+  });
+});
+
 describe("toGoalProgressCard", () => {
   it.each([
     ["blocked", "needs_attention", undefined, "blocked_attention", "blocked"],

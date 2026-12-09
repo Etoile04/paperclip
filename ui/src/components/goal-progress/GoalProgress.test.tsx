@@ -43,6 +43,7 @@ function issue(id: string, overrides: Partial<GoalProgressIssueInput> = {}): Goa
     title: `Card ${id}`,
     status: "todo",
     parentId: null,
+    createdFromIssueId: null,
     goalId: null,
     projectId: null,
     createdAt: at,
@@ -197,7 +198,33 @@ describe("GoalProgress", () => {
     expect(listCompactMock).not.toHaveBeenCalled();
   });
 
-  it("asks for every page of the compact list with the blocker signal", async () => {
+  it("shows a card that reaches the goal only through the card it was created from", async () => {
+    stubResizeObserver();
+    // No goal and no parent of its own: it is in the goal because a card under the epic made it.
+    const queryClient = new QueryClient();
+    queryClient.setQueryData(queryKeys.issues.goalProgress("company-1"), [
+      ...fixture(),
+      issue("spawn", { createdFromIssueId: "todo-leaf", status: "in_progress", startedAt: new Date(NOW - DAY) }),
+    ]);
+
+    const view = await render(
+      <QueryClientProvider client={queryClient}>
+        <GoalProgress
+          goal={GOAL}
+          companyId="company-1"
+          allGoals={[GOAL]}
+          allProjects={PROJECTS}
+        />
+      </QueryClientProvider>,
+    );
+
+    const text = view.textContent ?? "";
+    expect(text).toContain("1 in progress");
+    expect(view.querySelector('a[href="/issues/NFM-SPAWN"]')).not.toBeNull();
+    expect(text).toContain("A card hangs under the card it was created from");
+  });
+
+  it("asks for every page of the compact list with the blocker signal and the creation source", async () => {
     stubResizeObserver();
     listCompactMock.mockResolvedValue([]);
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -216,7 +243,7 @@ describe("GoalProgress", () => {
 
     expect(listCompactMock).toHaveBeenCalledWith(
       "company-1",
-      expect.objectContaining({ includeBlockedBy: true, limit: 500 }),
+      expect.objectContaining({ includeBlockedBy: true, includeCreationSource: true, limit: 500 }),
       expect.objectContaining({ signal: expect.any(AbortSignal) }),
     );
     expect(container?.textContent).toContain("No cards reach this goal yet.");
