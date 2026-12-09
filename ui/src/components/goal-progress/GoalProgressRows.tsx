@@ -29,6 +29,7 @@ import {
   allGoalProgressExpanded,
   countGoalProgressMatches,
   goalProgressBranch,
+  goalProgressChipCounts,
   goalProgressDoneAt,
   goalProgressIndent,
   goalProgressLabel,
@@ -41,9 +42,9 @@ import {
   topGoalProgressExpansion,
   type GoalProgressBranch,
   type GoalProgressCard,
+  type GoalProgressChipCounts,
   type GoalProgressExpansion,
   type GoalProgressFilter,
-  type GoalProgressNarrowFilter,
   type GoalProgressNode,
   type GoalProgressTempo,
 } from "@/lib/goal-progress";
@@ -77,8 +78,6 @@ interface RowContext {
   counts: ReadonlyMap<string, number> | null;
   parentOf: ReadonlyMap<string, GoalProgressNode | null>;
   depthOf: ReadonlyMap<string, number>;
-  /** The level of the first row, counted from the goal's top-level cards. */
-  baseLevel: number;
   /** Cards on the path from the top down to the one in focus; their rows are marked. */
   pathIds: ReadonlySet<string>;
   open: Record<string, boolean>;
@@ -132,8 +131,8 @@ function collectOpenLeaves(
 
 /**
  * Past the full indent a row says where it sits; a folded chain says where it
- * ends. The level is counted from the goal's top-level cards, as the overview's
- * axis counts it, so a row says the same level whichever branch is on show.
+ * ends. The level is counted from the first row, so it is the same number the
+ * reader would get by counting the indent steps down to it.
  */
 function LevelTag({ level, ends }: { level: number; ends?: boolean }) {
   if (level <= GOAL_PROGRESS_INDENT_LEVELS) return null;
@@ -164,7 +163,7 @@ function LeafRow({ card, depth, ctx }: { card: GoalProgressCard; depth: number; 
         {goalProgressLabel(card)}
       </span>
       <CardLink card={card} className="min-w-0 flex-1 truncate text-sm hover:underline" />
-      <LevelTag level={ctx.baseLevel + depth} />
+      <LevelTag level={depth} />
       {card.attention !== "none" && (
         <span className="shrink-0 text-xs font-medium">{ATTENTION_LABEL[card.attention]}</span>
       )}
@@ -244,7 +243,7 @@ function Row({ node, depth, ctx }: { node: GoalProgressNode; depth: number; ctx:
   ) : null;
   const levelTag = (
     <LevelTag
-      level={ctx.baseLevel + (folded > 0 ? (ctx.depthOf.get(tail.card.id) ?? depth) : depth)}
+      level={folded > 0 ? (ctx.depthOf.get(tail.card.id) ?? depth) : depth}
       ends={folded > 0}
     />
   );
@@ -380,10 +379,14 @@ interface RowsProps {
   now: number;
   /** The container these rows are rooted at; null for the whole goal. */
   viewRootId?: string | null;
-  /** The level that container sits at, as the overview counts levels; 1 for the whole goal. */
-  rootLevel?: number;
   /** Cards on the path from the top down to the one in focus; their rows are marked. */
   pathIds?: ReadonlySet<string>;
+  /**
+   * What each filter chip counts. Counted over the whole goal while the rows
+   * show one branch, so a chip does not change its number as the view moves;
+   * left out, the chips count the leaves of the tree they are given.
+   */
+  chipCounts?: GoalProgressChipCounts;
   /** Roots the rows at a container. */
   onShowBranch?: (id: string) => void;
 }
@@ -393,8 +396,8 @@ export function GoalProgressRows({
   tempo,
   now,
   viewRootId = null,
-  rootLevel = 1,
   pathIds = NO_PATH,
+  chipCounts,
   onShowBranch,
 }: RowsProps) {
   const [filter, setFilter] = useState<GoalProgressFilter>("all");
@@ -432,12 +435,11 @@ export function GoalProgressRows({
   }, [tree, filter, now, tempo.p85Ms]);
   // Under a narrow filter a container starts open; "Open" keeps the user's state.
   const autoExpand = filter === "needs" || filter === "recent" || filter === "aged";
-  // Counted over what these rows show, so a chip's number is the rows it brings.
-  const chipCounts = useMemo(() => {
-    const kept = (narrow: GoalProgressNarrowFilter) =>
-      goalProgressMatchingLeaves(tree.leaves, narrow, now, tempo.p85Ms).size;
-    return { open: kept("open"), needs: kept("needs"), recent: kept("recent"), aged: kept("aged") };
-  }, [tree, now, tempo.p85Ms]);
+  const ownChips = useMemo(
+    () => goalProgressChipCounts(tree.leaves, now, tempo.p85Ms),
+    [tree, now, tempo.p85Ms],
+  );
+  const chips = chipCounts ?? ownChips;
 
   let emptyText: string | null = null;
   if (matching && matches && matches.total === 0) {
@@ -452,7 +454,6 @@ export function GoalProgressRows({
     counts: matches?.byContainer ?? null,
     parentOf: index.parentOf,
     depthOf: index.depthOf,
-    baseLevel: rootLevel,
     pathIds,
     open: state.open,
     unfold: state.unfold,
@@ -490,7 +491,7 @@ export function GoalProgressRows({
               >
                 {FILTER_LABEL[key]}
                 {key !== "all" && (
-                  <span className="ml-1 tabular-nums opacity-70">{chipCounts[key]}</span>
+                  <span className="ml-1 tabular-nums opacity-70">{chips[key]}</span>
                 )}
               </Button>
             );

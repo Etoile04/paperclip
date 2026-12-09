@@ -12,10 +12,12 @@ import {
   buildGoalProgressTree,
   countGoalProgressMatches,
   donePercentGoalProgress,
+  goalProgressBandHeights,
   goalProgressBranch,
   goalProgressBranchOf,
   goalProgressBranchRoot,
   goalProgressBurnup,
+  goalProgressChipCounts,
   goalProgressContainerIds,
   goalProgressDoneAt,
   goalProgressIndent,
@@ -443,6 +445,12 @@ describe("filters", () => {
     expect(byContainer.get("epic")).toBe(1);
     expect(byContainer.has("finished")).toBe(false);
   });
+
+  it("counts each chip's leaves over the leaves it is given", () => {
+    const { leaves } = fixture();
+    expect(goalProgressChipCounts(leaves, NOW, null)).toEqual({ open: 2, needs: 1, recent: 2, aged: 0 });
+    expect(goalProgressChipCounts(leaves, NOW, 30 * DAY)).toEqual({ open: 2, needs: 1, recent: 2, aged: 1 });
+  });
 });
 
 // Deep trees
@@ -575,8 +583,8 @@ describe("deep trees", () => {
     expect(initialGoalProgressExpansion(tree).unfold.size).toBe(0);
   });
 
-  it("follows the work through a chain under a plain container, and stops at the next plain one", () => {
-    // epic › (a card beside) fix-0 › fix-1 › end › leaf: fix-0 to end is one chain, and it opens onto its end.
+  it("leaves a chain under that first container folded, one click away", () => {
+    // epic › (a card beside) fix-0 › fix-1 › end › leaf: fix-0 to end is one chain, and it stays a path line.
     const tree = build([
       issue("epic", { projectId: "proj" }),
       issue("card", { parentId: "epic" }),
@@ -585,10 +593,22 @@ describe("deep trees", () => {
       issue("end", { parentId: "fix-1" }),
       issue("leaf", { parentId: "end" }),
     ]);
-    expect(initialGoalProgressExpansion(tree).open).toEqual({
-      epic: true,
-      "fix-0": true,
-      end: true,
+    expect(initialGoalProgressExpansion(tree).open).toEqual({ epic: true, "fix-0": true });
+  });
+
+  it("opens a view rooted in a chain onto the chain's end, and leaves the next chain folded", () => {
+    // fix-1 › fix-2 is the rest of the chain; under its end, "live" heads a chain of its own.
+    const whole = build([
+      ...fixChain(3, []),
+      issue("side", { parentId: "fix-2" }),
+      issue("live", { parentId: "fix-2", createdAt: ago(1) }),
+      issue("live-2", { parentId: "live", createdAt: ago(0.5) }),
+      issue("leaf", { parentId: "live-2", createdAt: ago(0.25) }),
+    ]);
+    expect(initialGoalProgressExpansion(goalProgressBranchOf(node(whole, "fix-1"))).open).toEqual({
+      "fix-1": true,
+      "fix-2": true,
+      live: true,
     });
   });
 
@@ -602,6 +622,14 @@ describe("deep trees", () => {
     const { open, unfold } = allGoalProgressExpanded(tree);
     expect(Object.keys(open).sort()).toEqual(["epic", "fix-0", "fix-1", "fix-2"]);
     expect([...unfold].sort()).toEqual(["epic", "fix-0", "fix-1"]);
+  });
+});
+
+describe("goalProgressBandHeights", () => {
+  it("gives a shallow tree's levels room for a name, and a deep one's top levels, then thin rails", () => {
+    expect(goalProgressBandHeights(2)).toEqual([40, 36, 32]);
+    expect(goalProgressBandHeights(5)).toEqual([30, 26, 22, 19, 16, 14]);
+    expect(goalProgressBandHeights(8)).toEqual([30, 26, 22, 19, 16, 14, 7, 7, 7]);
   });
 });
 

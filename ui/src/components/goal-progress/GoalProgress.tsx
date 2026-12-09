@@ -15,7 +15,7 @@ import {
   goalProgressBranchOf,
   goalProgressBranchRoot,
   goalProgressBurnup,
-  goalProgressLevel,
+  goalProgressChipCounts,
   goalProgressPath,
   goalProgressTempo,
   indexGoalProgressTree,
@@ -119,6 +119,9 @@ export function GoalProgressView({ tree }: { tree: GoalProgressTree }) {
   const focus = nodeAt(hoverId) ?? root;
   const path = useMemo(() => (focus ? goalProgressPath(index, focus.card.id) : []), [index, focus]);
   const pathIds = useMemo(() => new Set(path.map((node) => node.card.id)), [path]);
+  // Counted over the whole goal, so the chips hold their numbers while the rows
+  // move from branch to branch.
+  const chips = useMemo(() => goalProgressChipCounts(tree.leaves, now, tempo.p85Ms), [tree, now, tempo.p85Ms]);
 
   if (tree.roots.length === 0) return <EmptyTree />;
 
@@ -133,27 +136,24 @@ export function GoalProgressView({ tree }: { tree: GoalProgressTree }) {
         {cards(tree.leaves.length)} under this goal: {tree.viaGoal} reached through a goal link,{" "}
         {tree.viaProject} through a linked project. A card with sub-tasks only rolls them up;
         cancelled cards leave the rate.
-        {index.maxDepth > 0 && ` The deepest card sits at level ${goalProgressLevel(index.maxDepth)}.`}
+        {index.maxDepth > 0 && ` The deepest card sits at level ${index.maxDepth}.`}
       </p>
       <GoalProgressBurnup stats={tempo} series={burnup} defaultOpen={false} />
-      {/* Nothing nests in a flat tree, so there is no picture to draw over its rows. */}
-      {index.maxDepth > 0 && (
-        <GoalProgressIcicle
-          tree={tree}
-          index={index}
-          selectedId={root?.card.id ?? null}
-          hoverId={hoverId}
-          onHover={setHoverId}
-          onSelect={show}
-        />
-      )}
+      <GoalProgressIcicle
+        tree={tree}
+        index={index}
+        selectedId={root?.card.id ?? null}
+        hoverId={hoverId}
+        onHover={setHoverId}
+        onSelect={show}
+      />
       <GoalProgressRows
         tree={view}
         tempo={tempo}
         now={now}
         viewRootId={root?.card.id ?? null}
-        rootLevel={root ? goalProgressLevel(index.depthOf.get(root.card.id) ?? 0) : 1}
         pathIds={pathIds}
+        chipCounts={chips}
         onShowBranch={show}
       />
     </div>

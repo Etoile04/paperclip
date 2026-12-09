@@ -282,6 +282,11 @@ describe("GoalProgressView", () => {
     return found;
   }
 
+  /** What the overview's axis says, top band first. */
+  function axis(view: HTMLElement): Array<string | null> {
+    return [...view.querySelectorAll("svg > text")].map((label) => label.textContent);
+  }
+
   it("explains the rule when no card reaches the goal", async () => {
     const view = await render(
       <GoalProgressView tree={buildGoalProgressTree(GOAL, [GOAL], PROJECTS, [])} />,
@@ -296,17 +301,38 @@ describe("GoalProgressView", () => {
 
     for (const id of ["epic", "fix-0", "fix-11", "wip", "other", "other-card"]) block(view, id);
     expect(view.querySelectorAll("[data-block-id]").length).toBe(12 * 2 + 1 + 2 + 2);
-    expect(view.textContent).toContain("The deepest card sits at level 14.");
+    expect(view.textContent).toContain("The deepest card sits at level 13.");
     expect(view.textContent).toContain("⋯9 levels⋯");
+    // Levels count from 0, and a deep tree's axis names every fifth past twelve.
+    expect(axis(view)).toEqual(["L0", "L5", "L10"]);
+    // A deep tree gives its top levels 30, 26, 22… px; the block leaves a gap below it.
+    expect(block(view, "epic").querySelector("rect")?.getAttribute("height")).toBe("29");
+    expect(block(view, "fix-0").querySelector("rect")?.getAttribute("height")).toBe("25");
   });
 
-  it("draws no picture over a flat tree", async () => {
+  it("draws the picture over a flat tree too, as one band", async () => {
     stubResizeObserver();
     const view = await render(
       <GoalProgressView tree={buildGoalProgressTree(GOAL, [GOAL], PROJECTS, [issue("lone", { goalId: "goal-1" })])} />,
     );
-    expect(view.querySelector("[data-block-id]")).toBeNull();
+    expect(block(view, "lone")).toBeDefined();
+    expect(axis(view)).toEqual(["L0"]);
     expect(view.textContent).toContain("NFM-LONE");
+    expect(view.textContent).not.toContain("The deepest card");
+  });
+
+  it("keeps the chips on the whole goal's numbers while the rows show one branch", async () => {
+    stubResizeObserver();
+    const view = await render(<GoalProgressView tree={deepTree()} />);
+    expect(buttonStartingWith(view, "Needs you").textContent).toBe("Needs you2");
+
+    await fire(block(view, "other"), "click");
+
+    // The branch holds one of the two cards; the chip still says two, and narrows the rows to that one.
+    expect(buttonStartingWith(view, "Needs you").textContent).toBe("Needs you2");
+    await click(buttonStartingWith(view, "Needs you"));
+    expect(view.querySelector('a[href="/issues/NFM-OTHER-CARD"]')).not.toBeNull();
+    expect(view.querySelector('a[href="/issues/NFM-STUCK"]')).toBeNull();
   });
 
   it("roots the rows at the branch of a clicked block, pins the path, and comes back whole", async () => {
@@ -339,7 +365,7 @@ describe("GoalProgressView", () => {
 
     // The rows start at the container the card sits in, the end of the chain: no path line, just its cards.
     expect(view.querySelector('a[href="/issues/NFM-OTHER-CARD"]')).toBeNull();
-    expect(view.textContent).not.toContain("to L13");
+    expect(view.textContent).not.toContain("to L");
     expect(view.textContent).toContain("Card epic");
     expect(block(view, "fix-11").querySelector('rect[stroke-width="2"]')).not.toBeNull();
   });
@@ -353,7 +379,7 @@ describe("GoalProgressView", () => {
     expect(block(view, "wip").getAttribute("opacity")).toBe("1");
     expect(block(view, "fix-5").getAttribute("opacity")).toBe("1");
     expect(block(view, "other").getAttribute("opacity")).toBe("0.22");
-    expect(view.textContent).toContain("L14");
+    expect(view.textContent).toContain("L13");
     expect(view.textContent).toContain("under Card epic › Card fix-0 ⋯ 9 levels ⋯ Card fix-10 › Card fix-11");
 
     await fire(block(view, "wip"), "mouseout");
@@ -380,7 +406,7 @@ describe("GoalProgressRows: deep chains", () => {
 
     const text = view.textContent ?? "";
     expect(text).toContain("⋯9 levels⋯");
-    expect(text).toContain("to L13");
+    expect(text).toContain("to L12");
     // The notes beside the inner levels; the one beside the chain's end is a row of its own.
     expect(text).toContain("+11 finished");
     expect(view.querySelector('a[href="/issues/NFM-FIX-5"]')).toBeNull();
@@ -427,36 +453,22 @@ describe("GoalProgressRows: deep chains", () => {
     expect(show).toHaveBeenCalledWith("other");
   });
 
-  it("counts the chips over the branch on show", async () => {
+  it("numbers a chain's levels from the branch on show, as its indent does", async () => {
     stubResizeObserver();
     const whole = tree();
     const tempo = goalProgressTempo(whole.leaves, NOW);
-    const view = await render(
-      <GoalProgressRows tree={goalProgressBranchOf(nodeOf(whole, "epic"))} tempo={tempo} now={NOW} viewRootId="epic" />,
-    );
-
-    expect(buttonStartingWith(view, "Needs you").textContent).toBe("Needs you1");
-    expect(view.querySelector('a[href="/issues/NFM-STUCK"]')).not.toBeNull();
-    expect(view.querySelector('a[href="/issues/NFM-OTHER-CARD"]')).toBeNull();
-  });
-
-  it("says a chain's level the same way whichever branch is on show", async () => {
-    stubResizeObserver();
-    const whole = tree();
-    const tempo = goalProgressTempo(whole.leaves, NOW);
-    // Rooted at fix-5: the chain left is seven cards long, and still ends at level 13.
+    // Rooted at fix-2: the chain's end is nine indents down, not the twelve it is from the goal's top.
     const view = await render(
       <GoalProgressRows
-        tree={goalProgressBranchOf(nodeOf(whole, "fix-5"))}
+        tree={goalProgressBranchOf(nodeOf(whole, "fix-2"))}
         tempo={tempo}
         now={NOW}
-        viewRootId="fix-5"
-        rootLevel={7}
+        viewRootId="fix-2"
       />,
     );
 
-    expect(view.textContent).toContain("⋯3 levels⋯");
-    expect(view.textContent).toContain("to L13");
+    expect(view.textContent).toContain("to L9");
+    expect(view.textContent).not.toContain("to L12");
   });
 
   it("keeps each view's expansion, so coming back to a branch finds it as left", async () => {

@@ -9,8 +9,8 @@ import { useId, useMemo } from "react";
 import {
   GOAL_PROGRESS_STATUSES,
   donePercentGoalProgress,
+  goalProgressBandHeights,
   goalProgressBranch,
-  goalProgressLevel,
   goalProgressPath,
   layoutGoalProgressIcicle,
   totalGoalProgress,
@@ -45,11 +45,6 @@ const BAND_GAP = 1;
 const LABEL_MIN_H = 13;
 const FONT_PX = 11;
 const LABEL_PAD = 5;
-
-/** A band's height: 40px for the top-level cards, four fifths of that a level down, no less than a rail. */
-function bandHeight(depth: number): number {
-  return Math.max(7, Math.round(40 * 0.8 ** depth));
-}
 
 // A full-width character (CJK, full-width punctuation) is a whole em at this size; the rest average a little over half.
 const WIDE_CHAR = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\u3000-\u303F\uFF00-\uFFEF]/u;
@@ -99,10 +94,7 @@ export function GoalProgressIcicle({ tree, index, selectedId, hoverId, onHover, 
   // Labels are clipped by their own block; the clip paths need ids unique to this picture.
   const uid = useId().replace(/[^a-zA-Z0-9]/g, "");
   const layout = useMemo(() => layoutGoalProgressIcicle(tree), [tree]);
-  const heights = useMemo(
-    () => Array.from({ length: layout.maxDepth + 1 }, (_, depth) => bandHeight(depth)),
-    [layout.maxDepth],
-  );
+  const heights = useMemo(() => goalProgressBandHeights(layout.maxDepth), [layout.maxDepth]);
   const tops = useMemo(() => {
     const out: number[] = [];
     let y = PAD;
@@ -154,7 +146,7 @@ export function GoalProgressIcicle({ tree, index, selectedId, hoverId, onHover, 
                 textAnchor="end"
                 fill="var(--muted-foreground)"
               >
-                L{goalProgressLevel(depth)}
+                L{depth}
               </text>
             ) : null,
           )}
@@ -169,7 +161,6 @@ export function GoalProgressIcicle({ tree, index, selectedId, hoverId, onHover, 
             const named = !leaf && ph >= LABEL_MIN_H;
             const label = named ? fitLabel(node.card.title, pw - LABEL_PAD * 2) : null;
             const clip = `${uid}-${id}`;
-            const level = goalProgressLevel(depth);
             return (
               <g
                 key={id}
@@ -180,7 +171,7 @@ export function GoalProgressIcicle({ tree, index, selectedId, hoverId, onHover, 
                 onMouseLeave={() => onHover(null)}
                 onClick={() => onSelect(id)}
               >
-                <title>{`Level ${level} · ${node.card.title} · ${describe(node)}`}</title>
+                <title>{`Level ${depth} · ${node.card.title} · ${describe(node)}`}</title>
                 {leaf ? (
                   <rect
                     x={px}
@@ -252,7 +243,7 @@ export function GoalProgressIcicle({ tree, index, selectedId, hoverId, onHover, 
             <span className="min-w-0 max-w-[18rem] truncate font-medium text-foreground">
               {hovered.card.title}
             </span>
-            <span className="shrink-0">L{goalProgressLevel(hoveredPath.length - 1)}</span>
+            <span className="shrink-0">L{hoveredPath.length - 1}</span>
             <span className="shrink-0">{describe(hovered)}</span>
             <span className="min-w-0 flex-1 truncate">
               {hoveredPath.length > 1 ? `under ${pathText(hoveredPath.slice(0, -1))}` : "a top-level card"}

@@ -580,6 +580,11 @@ export function countGoalProgressMatches(
 // of a fix — and a row that steps a fixed distance in per level runs out of page
 // by the tenth. The overview picture and the deep rows both come down to
 // looking at the tree from one of its nodes.
+//
+// How deep a card sits is counted from the top of what is on show: the cards on
+// top are at 0, their sub-cards at 1. The overview's axis and the rows' level
+// tags both say this number — the overview counts from the goal's own top, the
+// rows from the branch they are rooted at.
 
 /** A row's step in from the left, per level, while every level still gets one. */
 export const GOAL_PROGRESS_INDENT_PX = 18;
@@ -600,11 +605,42 @@ export function goalProgressIndent(depth: number): number {
   );
 }
 
-/** The level a card is shown at: the top-level cards are level 1. */
-export function goalProgressLevel(depth: number): number {
-  return depth + 1;
+const BAND_RAIL_PX = 7;
+
+/**
+ * The overview's band heights in px, one per level, the top level first: the
+ * top levels get room for a name; past six the bands are thin rails. A shallow
+ * tree has fewer levels to spend its height on, so each gets more.
+ */
+export function goalProgressBandHeights(maxDepth: number): number[] {
+  const head = maxDepth <= 4 ? [40, 36, 32, 30, 28] : [30, 26, 22, 19, 16, 14];
+  return Array.from({ length: maxDepth + 1 }, (_, depth) =>
+    depth < head.length ? head[depth]! : BAND_RAIL_PX,
+  );
 }
 
+/**
+ * How many leaves each narrow filter keeps. Counted once over the whole goal,
+ * so the chips hold still while the view moves.
+ */
+export interface GoalProgressChipCounts {
+  open: number;
+  needs: number;
+  recent: number;
+  aged: number;
+}
+
+export function goalProgressChipCounts(
+  leaves: ReadonlyArray<GoalProgressCard>,
+  now: number,
+  p85Ms: number | null,
+): GoalProgressChipCounts {
+  const count = (filter: GoalProgressNarrowFilter) =>
+    goalProgressMatchingLeaves(leaves, filter, now, p85Ms).size;
+  return { open: count("open"), needs: count("needs"), recent: count("recent"), aged: count("aged") };
+}
+
+/** Where each card of a tree is: its node, its parent, and how deep it sits. */
 export interface GoalProgressIndex {
   nodeOf: Map<string, GoalProgressNode>;
   parentOf: Map<string, GoalProgressNode | null>;
@@ -737,29 +773,23 @@ export function topGoalProgressExpansion(view: Pick<GoalProgressTree, "roots">):
 }
 
 /**
- * Roots open, each onto what is still working under it: a root that is a chain
- * opens onto the end of the chain — the levels in between stay one path line —
- * and that end's first container child with open work opens too. The work is
- * followed on only while it runs through another chain; a plain container
- * shows its children one click away.
+ * Roots open, plus only the first container of the root's end that still has
+ * open work. A root that is a chain opens onto the end of the chain — the
+ * levels in between stay one path line — not onto its history: a chain under
+ * that first container stays folded until it is opened.
  */
 export function initialGoalProgressExpansion(view: Pick<GoalProgressTree, "roots">): GoalProgressExpansion {
-  const { open, unfold } = topGoalProgressExpansion(view);
+  const open: Record<string, boolean> = {};
   for (const root of view.roots) {
-    let at: GoalProgressNode | null = root;
-    while (at !== null) {
-      const chain = goalProgressChain(at);
-      const tail = chain[chain.length - 1]!;
-      if (chain.length > 1) open[tail.card.id] = true;
-      const next = tail.children.find(
-        (child) => child.children.length > 0 && openGoalProgress(child.tally) > 0,
-      );
-      if (!next) break;
-      open[next.card.id] = true;
-      at = goalProgressChain(next).length > 1 ? next : null;
-    }
+    if (root.children.length === 0) continue;
+    open[root.card.id] = true;
+    const chain = goalProgressChain(root);
+    const tail = chain[chain.length - 1]!;
+    if (chain.length > 1) open[tail.card.id] = true;
+    const next = tail.children.find((child) => child.children.length > 0 && openGoalProgress(child.tally) > 0);
+    if (next) open[next.card.id] = true;
   }
-  return { open, unfold };
+  return { open, unfold: new Set() };
 }
 
 /** Every container open, and every chain shown one level per row. */
