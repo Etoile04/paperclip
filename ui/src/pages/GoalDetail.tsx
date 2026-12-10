@@ -15,6 +15,7 @@ import { StatusBadge } from "../components/StatusBadge";
 import { InlineEditor } from "../components/InlineEditor";
 import { EntityRow } from "../components/EntityRow";
 import { PageSkeleton } from "../components/PageSkeleton";
+import { PluginSlotMount, usePluginSlots } from "../plugins/slots";
 import { cn, projectUrl } from "../lib/utils";
 import { Button } from "@/components/ui/button";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -47,7 +48,7 @@ export function GoalPropertiesToggleButton({
 }
 
 export function GoalDetail() {
-  const { goalId } = useParams<{ goalId: string }>();
+  const { goalId, companyPrefix } = useParams<{ goalId: string; companyPrefix?: string }>();
   const { selectedCompanyId, setSelectedCompanyId } = useCompany();
   const { openNewGoal } = useDialogActions();
   const { openPanel, closePanel, panelVisible, setPanelVisible } = usePanel();
@@ -64,6 +65,18 @@ export function GoalDetail() {
     enabled: !!goalId
   });
   const resolvedCompanyId = goal?.companyId ?? selectedCompanyId;
+
+  const { slots: pluginDetailSlots } = usePluginSlots({
+    slotTypes: ["detailTab"],
+    entityType: "goal",
+    companyId: resolvedCompanyId,
+    enabled: !!resolvedCompanyId,
+  });
+  const pluginTabs = pluginDetailSlots.map((slot) => ({
+    value: `plugin:${slot.pluginKey}:${slot.id}`,
+    label: slot.displayName,
+    slot,
+  }));
 
   const { data: allGoals } = useQuery({
     queryKey: queryKeys.goals.list(resolvedCompanyId!),
@@ -184,6 +197,11 @@ export function GoalDetail() {
           <TabsTrigger value="projects">
             Projects ({linkedProjects.length})
           </TabsTrigger>
+          {pluginTabs.map((tab) => (
+            <TabsTrigger key={tab.value} value={tab.value}>
+              {tab.label}
+            </TabsTrigger>
+          ))}
         </TabsList>
 
         <TabsContent value="children" className="mt-4 space-y-3">
@@ -221,6 +239,21 @@ export function GoalDetail() {
             </div>
           )}
         </TabsContent>
+
+        {pluginTabs.map((tab) => (
+          <TabsContent key={tab.value} value={tab.value} className="mt-4">
+            <PluginSlotMount
+              slot={tab.slot}
+              context={{
+                companyId: goal.companyId,
+                companyPrefix: companyPrefix ?? null,
+                entityId: goal.id,
+                entityType: "goal",
+              }}
+              missingBehavior="placeholder"
+            />
+          </TabsContent>
+        ))}
       </Tabs>
     </div>
   );

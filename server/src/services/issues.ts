@@ -6,6 +6,7 @@ import { externalConversationStateSql, nonIdleSlackIssueCondition, resumeSlackCo
 import { documentService } from "./documents.js";
 import { parseTaskSearch, taskSearchCtes, taskSearchScore } from "./task-search.js";
 import { createdFromIssueCondition } from "./issue-creation-origin.js";
+import { creationSourceMapForIssues } from "./issue-creation-source.js";
 import { executionProjectionsForRuns } from "./execution-projection.js";
 import type { ExecutionProjection } from "@paperclipai/shared";
 import { Buffer } from "node:buffer";
@@ -1833,6 +1834,8 @@ export interface IssueFilters {
   includeBlockedBy?: boolean;
   includeBlockedInboxAttention?: boolean;
   includeLiveDescendantSummary?: boolean;
+  /** Adds `createdFromIssueId` to each row: the card the run that made it was working on, where there is one. */
+  includeCreationSource?: boolean;
   hasPlanDocument?: boolean;
   lowTrustBoundary?: LowTrustBoundary & { companyId: string };
   q?: string;
@@ -8005,6 +8008,7 @@ export function issueService(db: Db) {
         filters?.includeBlockedInboxAttention === true;
       const includeLiveDescendantSummary =
         filters?.includeLiveDescendantSummary === true;
+      const includeCreationSource = filters?.includeCreationSource === true;
       const rawSearch = filters?.q?.trim() ?? "";
       const hasSearch = rawSearch.length > 0;
       const taskSearch = parseTaskSearch(rawSearch);
@@ -8178,6 +8182,7 @@ export function issueService(db: Db) {
         archiveRows,
         blockedByMap,
         liveDescendantCountByIssueId,
+        creationSourceByIssueId,
       ] = await Promise.all([
         contextUserId
           ? userCommentStatsForIssues(db, companyId, contextUserId, issueIds)
@@ -8195,6 +8200,9 @@ export function issueService(db: Db) {
         includeLiveDescendantSummary
           ? liveDescendantCountMapForIssues(db, companyId, issueIds)
           : Promise.resolve(new Map<string, number>()),
+        includeCreationSource
+          ? creationSourceMapForIssues(db, companyId, withRuns)
+          : Promise.resolve(new Map<string, string>()),
       ]);
       const statsByIssueId = new Map(
         statsRows.map((row) => [row.issueId, row]),
@@ -8249,6 +8257,9 @@ export function issueService(db: Db) {
                     liveDescendantCountByIssueId.get(row.id) ?? 0,
                 }
               : {}),
+            ...(includeCreationSource
+              ? { createdFromIssueId: creationSourceByIssueId.get(row.id) ?? null }
+              : {}),
           };
         });
       }
@@ -8291,6 +8302,9 @@ export function issueService(db: Db) {
                 liveDescendantCount:
                   liveDescendantCountByIssueId.get(row.id) ?? 0,
               }
+            : {}),
+          ...(includeCreationSource
+            ? { createdFromIssueId: creationSourceByIssueId.get(row.id) ?? null }
             : {}),
           ...deriveIssueUserContext(row, contextUserId, {
             myLastCommentAt:

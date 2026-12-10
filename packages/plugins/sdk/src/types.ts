@@ -1431,6 +1431,11 @@ export interface PluginIssuesClient {
     originId?: string;
     status?: Issue["status"];
     includePluginOperations?: boolean;
+    /**
+     * Ask for `createdFromIssueId` on every returned card: the card the run
+     * that created it was working on, or null. Left undefined when not asked.
+     */
+    includeCreationSource?: boolean;
     limit?: number;
     offset?: number;
   }): Promise<Issue[]>;

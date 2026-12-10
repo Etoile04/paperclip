@@ -3050,6 +3050,9 @@ function toCompactIssue(issue: any): CompactIssue {
     ...(issue.liveDescendantCount !== undefined
       ? { liveDescendantCount: issue.liveDescendantCount }
       : {}),
+    ...(issue.createdFromIssueId !== undefined
+      ? { createdFromIssueId: issue.createdFromIssueId }
+      : {}),
     ...(issue.myLastTouchAt !== undefined
       ? { myLastTouchAt: issue.myLastTouchAt }
       : {}),
@@ -7949,6 +7952,9 @@ export function issueRoutes(
     const includeLiveDescendantSummary = parseOptionalBooleanQuery(
       req.query.includeLiveDescendantSummary,
     );
+    const includeCreationSource = parseOptionalBooleanQuery(
+      req.query.includeCreationSource,
+    );
     const assigneeAgentFilterRaw = req.query.assigneeAgentId;
     let assigneeAgentId: string | null | undefined;
     const rawUpdatedSince = req.query.updatedSince as string | undefined;
@@ -8044,6 +8050,12 @@ export function issueRoutes(
       });
       return;
     }
+    if (includeCreationSource === null) {
+      res.status(400).json({
+        error: "includeCreationSource must be true or false when provided",
+      });
+      return;
+    }
     if (assigneeAgentFilterRaw !== undefined) {
       if (typeof assigneeAgentFilterRaw !== "string") {
         res
@@ -8113,6 +8125,7 @@ export function issueRoutes(
         req.query.includeBlockedInboxAttention === "true" ||
         req.query.includeBlockedInboxAttention === "1",
       includeLiveDescendantSummary: includeLiveDescendantSummary === true,
+      includeCreationSource: includeCreationSource === true,
       hasPlanDocument,
       q: req.query.q as string | undefined,
       limit,

@@ -1846,6 +1846,7 @@ export interface WorkerToHostMethods {
       originId?: string;
       status?: string;
       includePluginOperations?: boolean;
+      includeCreationSource?: boolean;
       limit?: number;
       offset?: number;
     },
