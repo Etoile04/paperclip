@@ -22,6 +22,7 @@ import {
   type JsonRpcResponse,
   type PluginInvocationContext,
 } from "../src/protocol.js";
+import type { PluginIssuesClient } from "../src/types.js";
 import { isWorkerEntrypoint, startWorkerRpcHost } from "../src/worker-rpc-host.js";
 
 describe("isWorkerEntrypoint", () => {
@@ -1135,5 +1136,108 @@ describe("AI connection router RPC", () => {
       expect((await call("routeAiConnection", request) as { result: unknown }).result).toEqual({ kind: "selected", memberId: "authorized-member" });
       expect(received).toEqual(request);
     } finally { worker.stop(); reader.close(); input.destroy(); output.destroy(); }
+  });
+});
+
+describe("worker issues.list params", () => {
+  // `ctx.issues.list` names every key it sends, so a list option reaches the host
+  // only when the worker forwards it by name. These tests read the worker's
+  // `issues.list` request as the host would and answer it with one card.
+  function makeCardLister(input: Parameters<PluginIssuesClient["list"]>[0]) {
+    const hostToWorker = new PassThrough();
+    const workerToHost = new PassThrough();
+    const hostReadline = createInterface({ input: workerToHost });
+    const pending = new Map<string, (response: JsonRpcResponse) => void>();
+    const listParams: unknown[] = [];
+    let nextRequestId = 1;
+
+    const worker = startWorkerRpcHost({
+      plugin: definePlugin({
+        async setup(ctx) {
+          ctx.data.register("cards", async () => ctx.issues.list(input));
+        },
+      }),
+      stdin: hostToWorker,
+      stdout: workerToHost,
+    });
+
+    function callWorker(method: string, params: unknown) {
+      const id = `host-${nextRequestId++}`;
+      const result = new Promise<unknown>((resolve, reject) => {
+        pending.set(id, (response) => {
+          if ("error" in response && response.error) {
+            reject(new Error(response.error.message));
+            return;
+          }
+          resolve((response as { result?: unknown }).result);
+        });
+      });
+      hostToWorker.write(serializeMessage(createRequest(method, params, id)));
+      return result;
+    }
+
+    hostReadline.on("line", (line) => {
+      const message = parseMessage(line);
+      if (isJsonRpcResponse(message)) {
+        pending.get(String(message.id))?.(message);
+        pending.delete(String(message.id));
+        return;
+      }
+      if (!isJsonRpcRequest(message) || message.method !== "issues.list") return;
+      listParams.push(message.params);
+      hostToWorker.write(serializeMessage(createSuccessResponse(message.id, [CARD])));
+    });
+
+    function stop() {
+      worker.stop();
+      hostReadline.close();
+      hostToWorker.destroy();
+      workerToHost.destroy();
+    }
+
+    return { callWorker, listParams, stop };
+  }
+
+  const CARD = { id: "issue-1", companyId: "company-1", createdFromIssueId: "issue-0" };
+
+  const initializeParams = {
+    manifest: {
+      id: "paperclip.issues-list-test",
+      apiVersion: 1,
+      version: "1.0.0",
+      displayName: "Issues List Test",
+      description: "Test plugin",
+      author: "Paperclip",
+      categories: ["automation"],
+      capabilities: ["issues.read"],
+      entrypoints: { worker: "dist/worker.js" },
+    },
+    config: {},
+    instanceInfo: { instanceId: "test", hostVersion: "0.0.0" },
+    apiVersion: 1,
+  };
+
+  it("forwards includeCreationSource and hands the cards back with their creation source", async () => {
+    const worker = makeCardLister({ companyId: "company-1", includeCreationSource: true, limit: 5 });
+    try {
+      await worker.callWorker("initialize", initializeParams);
+
+      await expect(worker.callWorker("getData", { key: "cards", params: {} })).resolves.toEqual([CARD]);
+      expect(worker.listParams).toEqual([{ companyId: "company-1", includeCreationSource: true, limit: 5 }]);
+    } finally {
+      worker.stop();
+    }
+  });
+
+  it("leaves includeCreationSource out when it is not asked for", async () => {
+    const worker = makeCardLister({ companyId: "company-1" });
+    try {
+      await worker.callWorker("initialize", initializeParams);
+
+      await worker.callWorker("getData", { key: "cards", params: {} });
+      expect(worker.listParams).toEqual([{ companyId: "company-1" }]);
+    } finally {
+      worker.stop();
+    }
   });
 });

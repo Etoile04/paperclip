@@ -7,6 +7,7 @@ import { activityLog, agents, companies, createDb, heartbeatRuns, issues, projec
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { issueRoutes } from "../routes/issues.js";
 import { issueService } from "../services/issues.js";
+import { buildHostServices } from "../services/plugin-host-services.js";
 import { errorHandler } from "../middleware/index.js";
 
 const support = await getEmbeddedPostgresTestSupport();
@@ -152,5 +153,66 @@ describePostgres("tasks created from an issue", () => {
     expect(created.issue.originRunId).toBe(legacyRunId);
     const matches = await issueService(db).list(companyId, { createdFromIssueId: sourceId });
     expect(matches.map((row) => row.id)).toContain(created.issue.id);
+  });
+
+  it("names the card each task was created from, when asked, by the filter's own rule", async () => {
+    for (const view of [undefined, "compact"]) {
+      const extra = view ? { view } : {};
+      const result = await request(app()).get(`/api/companies/${companyId}/issues`).query({ includeCreationSource: true, ...extra });
+      expect(result.status, JSON.stringify(result.body)).toBe(200);
+      const sourceOfTitle = new Map(result.body.map((row: { title: string; createdFromIssueId?: string | null }) => [row.title, row.createdFromIssueId ?? null]));
+      // The four ways a run names its card, and a card from before origin runs were stamped.
+      expect(sourceOfTitle.get("Legacy top-level")).toBe(sourceId);
+      expect(sourceOfTitle.get("Native child")).toBe(sourceId);
+      expect(sourceOfTitle.get("Different parent")).toBe(sourceId);
+      expect(sourceOfTitle.get("No project, completed")).toBe(sourceId);
+      expect(sourceOfTitle.get("Historical child helper")).toBe(sourceId);
+      // A card made by no run, by a run of another company, or by one that names no card.
+      expect(sourceOfTitle.get("Manual child")).toBeNull();
+      expect(sourceOfTitle.get("Only commented on by source")).toBeNull();
+      expect(sourceOfTitle.get("No context")).toBeNull();
+      expect(sourceOfTitle.get("Wrong run company")).toBeNull();
+      // The first key wins: an unrelated run that names two cards goes by its own.
+      expect(sourceOfTitle.get("Same agent, unrelated run")).toBe(otherSourceId);
+
+      // The field and the filter name the same cards, each way round.
+      for (const [source, title] of [[sourceId, "Source"], [otherSourceId, "Other source"]] as const) {
+        const filtered = await request(app()).get(`/api/companies/${companyId}/issues`).query({ createdFromIssueId: source, ...extra });
+        expect(filtered.status, JSON.stringify(filtered.body)).toBe(200);
+        const byFilter = filtered.body.map((row: { title: string }) => row.title).sort();
+        const byField = result.body.filter((row: { createdFromIssueId?: string | null }) => row.createdFromIssueId === source).map((row: { title: string }) => row.title).sort();
+        expect(byField, `cards created from ${title}`).toEqual(byFilter);
+      }
+    }
+  });
+
+  it("leaves the creation source out unless asked, and rejects anything but true or false", async () => {
+    const plain = await request(app()).get(`/api/companies/${companyId}/issues`).query({ view: "compact" });
+    expect(plain.status).toBe(200);
+    expect(plain.body.length).toBeGreaterThan(0);
+    expect(plain.body.some((row: object) => "createdFromIssueId" in row)).toBe(false);
+    const invalid = await request(app()).get(`/api/companies/${companyId}/issues`).query({ includeCreationSource: "maybe" });
+    expect(invalid.status).toBe(400);
+  });
+
+  it("names the card each task was created from for a plugin's issue list too", async () => {
+    // A plugin worker reads cards through the host services, as the SDK's
+    // `ctx.issues.list` does; the option has to survive that hop.
+    const services = buildHostServices(db, "plugin-record-id", "test.progress", {
+      forPlugin: () => ({ emit: async () => {}, subscribe: () => {}, clear: () => {} }),
+    } as never);
+    try {
+      const rows = await services.issues.list({ companyId, includeCreationSource: true });
+      const sourceOfTitle = new Map(rows.map((row) => [row.title, row.createdFromIssueId ?? null]));
+      expect(sourceOfTitle.get("Legacy top-level")).toBe(sourceId);
+      expect(sourceOfTitle.get("Historical child helper")).toBe(sourceId);
+      expect(sourceOfTitle.get("Manual child")).toBeNull();
+
+      const plain = await services.issues.list({ companyId });
+      expect(plain.length).toBeGreaterThan(0);
+      expect(plain.some((row) => "createdFromIssueId" in row)).toBe(false);
+    } finally {
+      services.dispose();
+    }
   });
 });

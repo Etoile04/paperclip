@@ -814,6 +814,12 @@ export interface Issue {
   originKind?: IssueOriginKind;
   originId?: string | null;
   originRunId?: string | null;
+  /**
+   * The card the run that created this one was working on, where a run created
+   * it and that card is of the same company. Only present when asked for
+   * (`includeCreationSource`); null when the card was created from no card.
+   */
+  createdFromIssueId?: string | null;
   originIdentityContextId?: string | null;
   continuationIdentityContextId?: string | null;
   originFingerprint?: string | null;
@@ -920,6 +926,12 @@ export type CompactIssue = Pick<
   blockedInboxAttention?: IssueBlockedInboxAttention | null;
   scheduledRetry?: IssueScheduledRetry | null;
   liveDescendantCount?: number;
+  /**
+   * The card the run that created this one was working on, where a run created
+   * it and that card is of the same company. Only present when asked for
+   * (`includeCreationSource`); null when the card was created from no card.
+   */
+  createdFromIssueId?: string | null;
   myLastTouchAt?: Date | null;
   lastExternalCommentAt?: Date | null;
   lastActivityAt?: Date | null;
