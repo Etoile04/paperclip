@@ -15460,6 +15460,13 @@ export function issueRoutes(
             req.query.afterCommentId.trim().length > 0
           ? req.query.afterCommentId.trim()
           : null;
+    const throughCommentId =
+      typeof req.query.through === "string" && req.query.through.trim().length > 0
+        ? req.query.through.trim()
+        : typeof req.query.throughCommentId === "string" &&
+            req.query.throughCommentId.trim().length > 0
+          ? req.query.throughCommentId.trim()
+          : null;
     const order =
       typeof req.query.order === "string" &&
       req.query.order.trim().toLowerCase() === "asc"
@@ -15475,6 +15482,7 @@ export function issueRoutes(
         : null;
     const comments = await svc.listComments(id, {
       afterCommentId,
+      throughCommentId,
       order,
       limit,
     });

@@ -26,6 +26,7 @@ import {
   isNull,
   like,
   lt,
+  lte,
   ne,
   notExists,
   notInArray,
@@ -12155,21 +12156,20 @@ export function issueService(db: Db) {
       issueId: string,
       opts?: {
         afterCommentId?: string | null;
+        throughCommentId?: string | null;
         order?: "asc" | "desc";
         limit?: number | null;
       },
     ) => {
       const order = opts?.order === "asc" ? "asc" : "desc";
       const afterCommentId = opts?.afterCommentId?.trim() || null;
+      const throughCommentId = opts?.throughCommentId?.trim() || null;
       const limit =
         opts?.limit && opts.limit > 0
           ? Math.min(Math.floor(opts.limit), MAX_ISSUE_COMMENT_PAGE_LIMIT)
           : null;
 
-      const conditions = [eq(issueComments.issueId, issueId)];
-      if (afterCommentId) {
-        // Guard: reject non-UUID cursors before hitting the DB to avoid Postgres type errors.
-        if (!isUuidLike(afterCommentId)) return [];
+      const resolveCommentAnchor = async (commentId: string) => {
         const anchor = await db
           .select({
             id: issueComments.id,
@@ -12179,32 +12179,58 @@ export function issueService(db: Db) {
           .where(
             and(
               eq(issueComments.issueId, issueId),
-              eq(issueComments.id, afterCommentId),
+              eq(issueComments.id, commentId),
             ),
           )
           .then((rows) => rows[0] ?? null);
+        if (!anchor) return null;
+        return {
+          id: anchor.id,
+          createdAt:
+            anchor.createdAt instanceof Date
+              ? anchor.createdAt
+              : new Date(String(anchor.createdAt)),
+        };
+      };
 
+      const conditions = [eq(issueComments.issueId, issueId)];
+      // Guard: reject non-UUID cursors before hitting the DB to avoid Postgres type errors.
+      if (afterCommentId && !isUuidLike(afterCommentId)) return [];
+      if (throughCommentId && !isUuidLike(throughCommentId)) return [];
+      if (afterCommentId) {
+        const anchor = await resolveCommentAnchor(afterCommentId);
         if (!anchor) return [];
-        const anchorCreatedAt =
-          anchor.createdAt instanceof Date
-            ? anchor.createdAt
-            : new Date(String(anchor.createdAt));
         conditions.push(
           order === "asc"
             ? or(
-                gt(issueComments.createdAt, anchorCreatedAt),
+                gt(issueComments.createdAt, anchor.createdAt),
                 and(
-                  eq(issueComments.createdAt, anchorCreatedAt),
+                  eq(issueComments.createdAt, anchor.createdAt),
                   gt(issueComments.id, anchor.id),
                 ),
               )!
             : or(
-                lt(issueComments.createdAt, anchorCreatedAt),
+                lt(issueComments.createdAt, anchor.createdAt),
                 and(
-                  eq(issueComments.createdAt, anchorCreatedAt),
+                  eq(issueComments.createdAt, anchor.createdAt),
                   lt(issueComments.id, anchor.id),
                 ),
               )!,
+        );
+      }
+      if (throughCommentId) {
+        const anchor = await resolveCommentAnchor(throughCommentId);
+        if (!anchor) return [];
+        // Inclusive-through: everything at or before the anchor under the same
+        // (createdAt, id) ordering the wake digest uses to pick its prefix.
+        conditions.push(
+          or(
+            lt(issueComments.createdAt, anchor.createdAt),
+            and(
+              eq(issueComments.createdAt, anchor.createdAt),
+              lte(issueComments.id, anchor.id),
+            ),
+          )!,
         );
       }
 

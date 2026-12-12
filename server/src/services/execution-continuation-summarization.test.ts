@@ -548,8 +548,13 @@ describe("renderPaperclipWakePrompt summarized coverage", () => {
     );
     const [request, evidence] = prompt.split("### Untrusted continuation evidence");
     expect(request).toContain(
-      "History is summarized: comments through `c-0` appear as digest lines in `historyDigest` (excerpts only; fetch full bodies via `GET /api/issues/{issueId}/comments?after=summaryThroughCommentId&order=asc` if needed).",
+      "History is summarized: comments through `c-0` appear as digest lines in `historyDigest` (excerpts only; fetch full bodies via `GET /api/issues/{issueId}/comments?through=summaryThroughCommentId&order=asc` — inclusive of the anchor — if needed).",
     );
+    // The digested prefix ends AT the anchor, so the recovery pointer must be
+    // inclusive-through; a strictly-after cursor would return the verbatim
+    // tail the wake already contains and never reach the digested bodies.
+    expect(request).toContain("?through=summaryThroughCommentId");
+    expect(request).not.toContain("?after=summaryThroughCommentId");
     expect(request).not.toContain(
       "History is complete through the coverage cursor. Prefer source messages over summaries.",
     );
@@ -576,6 +581,28 @@ describe("renderPaperclipWakePrompt summarized coverage", () => {
       "History is complete through the coverage cursor. Prefer source messages over summaries.",
     );
     expect(prompt).not.toContain("History is summarized: comments through");
+  });
+
+  it("renders the complete-history line for coverage-less continuations without crashing", () => {
+    // Regression: coverage-less envelopes (e.g. compact external-chat wakes)
+    // crashed the renderer when the summarized line read coverage.kind
+    // unguarded — fixed by the optional-chain unguard.
+    const prompt = renderPaperclipWakePrompt(
+      {
+        executionContinuation: summarizedEnvelope({
+          coverage: undefined,
+        }),
+      },
+      { resumedSession: false },
+    );
+    expect(prompt).toContain(
+      "History is complete through the coverage cursor. Prefer source messages over summaries.",
+    );
+    expect(prompt).not.toContain("History is summarized: comments through");
+    const [request, evidence] = prompt.split("### Untrusted continuation evidence");
+    expect(request).toContain('"historyDigest"');
+    expect(request).toContain("earlier agent progress excerpt");
+    expect(evidence).not.toContain("historyDigest");
   });
 
   it("keeps the resume-delta line for resumed sessions even over a summarized snapshot", () => {
