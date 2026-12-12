@@ -16,6 +16,13 @@ import { hasConversationContinuationPolicy } from "./conversation-continuation.j
 import { queuedCommentIdsFromWakePayload } from "./issue-queued-comment-queue.js";
 import { childReviewOutcomes } from "./native-runtime/child-review-outcomes.js";
 import { isCompletedOnboardingHandoffWake } from "./chat-completion-delivery.js";
+import { logger } from "../middleware/logger.js";
+import {
+  buildWakeHistoryDigest,
+  resolveWakeHistoryConfig,
+  selectWakeHistoryTailIds,
+  shouldSummarizeWakeHistory,
+} from "./wake-history-budget.js";
 
 export class StaleExecutionContinuationError extends Error {
   constructor(readonly code: "continuation_task_ownership_changed") {
@@ -246,7 +253,7 @@ export async function buildExecutionContinuation(input: {
   // Missing source rows cannot silently become a claim of complete context.
   if (originCommentIds.some((id) => !rows.some((row) => row.id === id)))
     throw new Error("continuation_source_context_missing");
-  const messages = rows.map((row) => {
+  const toMessage = (row: (typeof rows)[number]) => {
     const safe = input.exposeLowTrustRaw
       ? row
       : sanitizeQuarantinedCommentForHigherTrust(row);
@@ -263,7 +270,31 @@ export async function buildExecutionContinuation(input: {
       deleted: row.deletedAt !== null,
       sourceTrust: row.sourceTrust,
     };
-  });
+  };
+  const wakeHistoryConfig = resolveWakeHistoryConfig();
+  const summarizeHistory = shouldSummarizeWakeHistory(rows, wakeHistoryConfig);
+  const mappedMessages = rows.map(toMessage);
+  const tailIds = summarizeHistory
+    ? selectWakeHistoryTailIds(mappedMessages, wakeHistoryConfig)
+    : null;
+  const messages = tailIds
+    ? mappedMessages.filter((message) => tailIds.has(message.id))
+    : mappedMessages;
+  const digestRows = tailIds
+    ? mappedMessages.filter((message) => !tailIds.has(message.id))
+    : [];
+  const historyDigest = tailIds
+    ? buildWakeHistoryDigest(digestRows, wakeHistoryConfig)
+    : undefined;
+  logger.info(
+    {
+      mode: summarizeHistory ? "summarized" : "full",
+      commentCount: rows.length,
+      messagesBytes: JSON.stringify(messages).length,
+      digestBytes: historyDigest ? JSON.stringify(historyDigest).length : 0,
+    },
+    "wake history envelope mode",
+  );
   const previousRun = input.previousContextRunId
     ? (
         await db
@@ -463,10 +494,13 @@ export async function buildExecutionContinuation(input: {
     unresolvedInteractionIds: interactions
       .filter((row) => row.status === "pending")
       .map((row) => row.id),
+    ...(historyDigest ? { historyDigest } : {}),
     coverage: {
-      kind: "full_task_history",
+      kind: summarizeHistory ? "summarized_history" : "full_task_history",
       throughCommentId: messages.at(-1)?.id ?? null,
-      summaryThroughCommentId: null,
+      summaryThroughCommentId: summarizeHistory
+        ? (digestRows.at(-1)?.id ?? null)
+        : null,
     },
   };
 }
