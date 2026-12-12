@@ -711,6 +711,63 @@ describe("issue execution policy routes", () => {
     );
   });
 
+  it("never nulls an armed monitor when a PATCH omits executionPolicy (NFM-6176)", async () => {
+    const armedPolicy = {
+      mode: "normal",
+      commentRequired: true,
+      stages: [],
+      monitor: {
+        nextCheckAt: "2026-12-12T04:20:00.000Z",
+        scheduledBy: "assignee",
+        kind: "external_service",
+        serviceName: "sre-d2g3-soak-tick",
+        notes: "mf-116 re-arm",
+      },
+    };
+    const issue = {
+      id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      companyId: "company-1",
+      status: "in_progress",
+      assigneeAgentId: "33333333-3333-4333-8333-333333333333",
+      assigneeUserId: null,
+      createdByUserId: null,
+      identifier: "PAP-1006",
+      title: "Armed monitor survives unrelated patch",
+      executionPolicy: armedPolicy,
+      executionState: null,
+      monitorAttemptCount: 115,
+      monitorNextCheckAt: new Date("2026-12-12T04:20:00.000Z"),
+      monitorLastTriggeredAt: new Date("2026-12-12T00:20:15.798Z"),
+      monitorNotes: "mf-115 tick notes",
+      monitorScheduledBy: "assignee",
+    };
+    mockIssueService.getById.mockResolvedValue(issue);
+    const updatePatchs: Array<Record<string, unknown>> = [];
+    mockIssueService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) => {
+      updatePatchs.push(patch);
+      return { ...issue, ...patch, updatedAt: new Date() };
+    });
+
+    const res = await request(await createApp({
+      type: "agent",
+      agentId: "33333333-3333-4333-8333-333333333333",
+      companyId: "company-1",
+      runId: "55555555-5555-4555-8555-555555555555",
+    }))
+      .patch("/api/issues/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+      .send({ priority: "high" });
+
+    expect(res.status).toBe(200);
+    expect(updatePatchs).toHaveLength(1);
+    const patch = updatePatchs[0]!;
+    // Omission is not a clear: the write must not carry an executionPolicy
+    // null (or any executionPolicy rewrite) for an unrelated field update.
+    expect(patch).not.toHaveProperty("executionPolicy");
+    expect(patch.monitorNextCheckAt).not.toBeNull();
+    expect(patch.monitorNextCheckAt).not.toBeUndefined();
+    expect((patch.monitorNextCheckAt as Date).toISOString()).toBe("2026-12-12T04:20:00.000Z");
+  });
+
   it("allows board-authored in_review repair updates without a review path", async () => {
     const issue = {
       id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
