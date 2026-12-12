@@ -404,14 +404,17 @@ import {
   HEARTBEAT_RUN_RESULT_OUTPUT_MAX_CHARS,
   HEARTBEAT_RUN_RESULT_SUMMARY_MAX_CHARS,
   HEARTBEAT_RUN_SAFE_RESULT_JSON_MAX_BYTES,
+  gateSelfAmplifyingFailurePresentation,
   hasAcceptedSemanticResult,
   isExternalChatPresentationContext,
+  isSelfAmplifyingTerminalFailure,
   mergeHeartbeatRunResultJson,
   readCompletedAssistantMessageCandidate,
   resolveHeartbeatRunResponse,
   selectHeartbeatRunFinalAgentMessage,
   summarizeRunErrorForModel,
   type RunPresentationDecision,
+  type SelfAmplifyingFailureRunInput,
 } from "./heartbeat-run-summary.js";
 import {
   buildHeartbeatRunStopMetadata,
@@ -27106,6 +27109,17 @@ export function heartbeatService(
 
         const finalizedRun = persistedRun ?? (await getRun(run.id));
         if (finalizedRun) {
+          // A dying prompt-too-long run must not feed the thread that killed
+          // it: compute the suppression once so the lifecycle ndjson event and
+          // the presentation gate below agree on the same evidence.
+          const selfAmplifyingFailureRun: SelfAmplifyingFailureRunInput = {
+            status,
+            error: runErrorMessage,
+            errorCode: runErrorCode,
+            resultJson: persistedResultJson,
+          };
+          const selfAmplifyingFailureSuppressed =
+            isSelfAmplifyingTerminalFailure(selfAmplifyingFailureRun);
           await appendRunEvent(finalizedRun, {
             eventType: "lifecycle",
             stream: "system",
@@ -27115,6 +27129,7 @@ export function heartbeatService(
               status,
               exitCode: adapterResult.exitCode,
               ...(readRunCancellation(finalizedRun.resultJson) ? { cancellation: readRunCancellation(finalizedRun.resultJson) } : {}),
+              ...(selfAmplifyingFailureSuppressed ? { commentSuppressed: true } : {}),
             },
           });
           try {
@@ -27190,8 +27205,14 @@ export function heartbeatService(
                 externalChatPresentationAuthorization ===
                   CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON,
             });
+            const suppressionGate = gateSelfAmplifyingFailurePresentation({
+              resolved,
+              run: selfAmplifyingFailureRun,
+            });
             let presentationDecision: RunPresentationDecision =
-              resolved.decision;
+              suppressionGate.presentationDecision;
+            const presentationSuppression =
+              suppressionGate.presentationSuppressed;
 
             if (
               issueId &&
@@ -27263,6 +27284,9 @@ export function heartbeatService(
                 resultJson: {
                   ...persistedResultJson,
                   presentationDecision,
+                  ...(presentationSuppression
+                    ? { presentationSuppressed: presentationSuppression }
+                    : {}),
                 },
                 updatedAt: new Date(),
               })
