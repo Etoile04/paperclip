@@ -7,14 +7,124 @@ export const HEARTBEAT_RUN_RESULT_SUMMARY_MAX_CHARS = 500;
 export const HEARTBEAT_RUN_RESULT_OUTPUT_MAX_CHARS = 4_096;
 export const HEARTBEAT_RUN_SAFE_RESULT_JSON_MAX_BYTES = 64 * 1024;
 
+export const TERMINAL_SESSION_FAILURE_CATEGORIES = [
+  "connection",
+  "access",
+  "limit",
+  "service",
+  "request",
+  "unknown",
+] as const;
+export type TerminalSessionFailureCategory =
+  (typeof TERMINAL_SESSION_FAILURE_CATEGORIES)[number];
+
+/** Same bucketing `summarizeRunErrorForModel` reports to the model. */
+export function normalizeTerminalSessionFailureCategory(
+  value: unknown,
+): TerminalSessionFailureCategory | null {
+  return typeof value === "string"
+    && (TERMINAL_SESSION_FAILURE_CATEGORIES as readonly string[]).includes(value)
+    ? (value as TerminalSessionFailureCategory)
+    : null;
+}
+
 /** Operator diagnostics are untrusted provider data, not model handoff prose. */
 export function summarizeRunErrorForModel(error: string | null, terminalFailureCategory?: unknown): string | null {
   if (terminalFailureCategory == null) return error;
-  const category = typeof terminalFailureCategory === "string"
-    && ["connection", "access", "limit", "service", "request", "unknown"].includes(terminalFailureCategory)
-    ? terminalFailureCategory
-    : "unknown";
+  const category =
+    normalizeTerminalSessionFailureCategory(terminalFailureCategory) ?? "unknown";
   return `ACP agent reported a terminal ${category} failure. Provider diagnostics are available in the run record.`;
+}
+
+export const RUN_PRESENTATION_SELF_AMPLIFYING_SUPPRESSION_REASON =
+  "self_amplifying_failure_suppressed";
+
+/**
+ * Terminal death vocabulary that feeds on the very thread it reports into:
+ * a prompt-too-long / compaction-failed run posting its own failure text back
+ * onto the issue grows the context that killed it (NFM-6048). Everything else
+ * — connection, access, service, request failures — stays commentable.
+ */
+export const SELF_AMPLIFYING_FAILURE_PATTERN =
+  /(compacting failed|context window limit|prompt (is )?too long|maximum context)/i;
+
+export interface SelfAmplifyingFailureRunInput {
+  status: string | null | undefined;
+  error: string | null | undefined;
+  errorCode?: string | null | undefined;
+  resultJson: Record<string, unknown> | null | undefined;
+}
+
+export interface RunPresentationSuppressionRecord {
+  reasonCode: typeof RUN_PRESENTATION_SELF_AMPLIFYING_SUPPRESSION_REASON;
+  category: TerminalSessionFailureCategory | null;
+  errorCode: string | null;
+  suppressedAt: string;
+}
+
+/**
+ * Pure classifier for run-presentation suppression. True only for a terminal
+ * failure whose bucketed category or retained diagnostics identify a context
+ * limit. Successful, cancelled, and non-limit failures never match, so all
+ * other presentation behavior is preserved byte for byte.
+ */
+export function isSelfAmplifyingTerminalFailure(
+  run: SelfAmplifyingFailureRunInput,
+): boolean {
+  if (run.status !== "failed" && run.status !== "timed_out") return false;
+  const terminalFailure = record(run.resultJson).terminalSessionFailure;
+  const terminalFailureRecord = record(terminalFailure);
+  if (
+    normalizeTerminalSessionFailureCategory(terminalFailureRecord.category) ===
+    "limit"
+  ) {
+    return true;
+  }
+  return SELF_AMPLIFYING_FAILURE_PATTERN.test(
+    [run.error, terminalFailureRecord.title, terminalFailureRecord.details]
+      .filter((value): value is string => typeof value === "string")
+      .join("\n"),
+  );
+}
+
+/**
+ * Presentation gate for the run-presentation comment path: a self-amplifying
+ * terminal death must add zero bytes to the issue thread. The decision is
+ * forced to `none` with the suppression reason, and the death stays visible
+ * off-thread through the returned record persisted on the run's resultJson.
+ */
+export function gateSelfAmplifyingFailurePresentation(input: {
+  resolved: ResolvedHeartbeatRunResponse;
+  run: SelfAmplifyingFailureRunInput;
+}): {
+  presentationDecision: RunPresentationDecision;
+  presentationSuppressed: RunPresentationSuppressionRecord | null;
+} {
+  if (!isSelfAmplifyingTerminalFailure(input.run)) {
+    return {
+      presentationDecision: input.resolved.decision,
+      presentationSuppressed: null,
+    };
+  }
+  const terminalFailureRecord = record(
+    record(input.run.resultJson).terminalSessionFailure,
+  );
+  return {
+    presentationDecision: {
+      ...input.resolved.decision,
+      commentAction: "none",
+      commentId: null,
+      reasonCodes: [RUN_PRESENTATION_SELF_AMPLIFYING_SUPPRESSION_REASON],
+    },
+    presentationSuppressed: {
+      reasonCode: RUN_PRESENTATION_SELF_AMPLIFYING_SUPPRESSION_REASON,
+      category: normalizeTerminalSessionFailureCategory(
+        terminalFailureRecord.category,
+      ),
+      errorCode: input.run.errorCode ?? null,
+      suppressedAt: new Date().toISOString(),
+    },
+  };
 }
 
 function truncateSummaryText(
