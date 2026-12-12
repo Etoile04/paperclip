@@ -25,8 +25,6 @@ import {
   isNotNull,
   isNull,
   like,
-  lt,
-  lte,
   ne,
   notExists,
   notInArray,
@@ -12169,68 +12167,34 @@ export function issueService(db: Db) {
           ? Math.min(Math.floor(opts.limit), MAX_ISSUE_COMMENT_PAGE_LIMIT)
           : null;
 
-      const resolveCommentAnchor = async (commentId: string) => {
-        const anchor = await db
-          .select({
-            id: issueComments.id,
-            createdAt: issueComments.createdAt,
-          })
-          .from(issueComments)
-          .where(
-            and(
-              eq(issueComments.issueId, issueId),
-              eq(issueComments.id, commentId),
-            ),
-          )
-          .then((rows) => rows[0] ?? null);
-        if (!anchor) return null;
-        return {
-          id: anchor.id,
-          createdAt:
-            anchor.createdAt instanceof Date
-              ? anchor.createdAt
-              : new Date(String(anchor.createdAt)),
-        };
-      };
-
       const conditions = [eq(issueComments.issueId, issueId)];
       // Guard: reject non-UUID cursors before hitting the DB to avoid Postgres type errors.
       if (afterCommentId && !isUuidLike(afterCommentId)) return [];
       if (throughCommentId && !isUuidLike(throughCommentId)) return [];
+      // Compare full (createdAt, id) tuples inside SQL. The anchor's timestamp
+      // must be resolved server-side: standard inserts stamp created_at with
+      // statement_timestamp() at microsecond precision, which a JS Date
+      // parameter (millisecond precision) can never equality-match — a
+      // ms-precision anchor param silently degraded `through` to
+      // strictly-before (its lte-id tie branch dead) and made `after`
+      // anchor-inclusive (its gt-id tie branch dead). A cursor naming no row
+      // on this issue yields a NULL tuple, which no row satisfies — the same
+      // return-empty semantics the explicit resolver had.
+      // `through` is an order-agnostic chronological bound: at-or-before the
+      // anchor under the (createdAt, id) ordering the wake digest uses to pick
+      // its prefix; `after` is the symmetric strict bound.
+      const anchorTuple = (cursorId: string) =>
+        sql`(SELECT created_at, id FROM ${issueComments} WHERE ${issueComments.issueId} = ${issueId} AND ${issueComments.id} = ${cursorId})`;
       if (afterCommentId) {
-        const anchor = await resolveCommentAnchor(afterCommentId);
-        if (!anchor) return [];
         conditions.push(
           order === "asc"
-            ? or(
-                gt(issueComments.createdAt, anchor.createdAt),
-                and(
-                  eq(issueComments.createdAt, anchor.createdAt),
-                  gt(issueComments.id, anchor.id),
-                ),
-              )!
-            : or(
-                lt(issueComments.createdAt, anchor.createdAt),
-                and(
-                  eq(issueComments.createdAt, anchor.createdAt),
-                  lt(issueComments.id, anchor.id),
-                ),
-              )!,
+            ? sql`(${issueComments.createdAt}, ${issueComments.id}) > ${anchorTuple(afterCommentId)}`
+            : sql`(${issueComments.createdAt}, ${issueComments.id}) < ${anchorTuple(afterCommentId)}`,
         );
       }
       if (throughCommentId) {
-        const anchor = await resolveCommentAnchor(throughCommentId);
-        if (!anchor) return [];
-        // Inclusive-through: everything at or before the anchor under the same
-        // (createdAt, id) ordering the wake digest uses to pick its prefix.
         conditions.push(
-          or(
-            lt(issueComments.createdAt, anchor.createdAt),
-            and(
-              eq(issueComments.createdAt, anchor.createdAt),
-              lte(issueComments.id, anchor.id),
-            ),
-          )!,
+          sql`(${issueComments.createdAt}, ${issueComments.id}) <= ${anchorTuple(throughCommentId)}`,
         );
       }
 

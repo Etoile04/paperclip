@@ -2858,6 +2858,67 @@ describeEmbeddedPostgres("issueService.list participantAgentId", () => {
     ]);
   });
 
+  it("keeps through inclusive and after strict for a default-path inserted anchor", async () => {
+    // Regression (NFM-6177 F1, HIGH): comments inserted through the standard
+    // service path are stamped with statement_timestamp() at microsecond
+    // precision, while a JS Date cursor parameter only carries millisecond
+    // precision. The anchor equality never matched, so `through` silently
+    // degraded to strictly-before (the newest digested comment became
+    // unreachable) and `after` silently included its anchor. The anchor here
+    // is seeded through addComment's default path — no explicit createdAt —
+    // which is exactly the case the explicit-timestamp fixtures miss.
+    const companyId = randomUUID();
+    const issueId = randomUUID();
+    const seedCommentId = randomUUID();
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Paperclip",
+      issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Production anchor issue",
+      status: "todo",
+      priority: "medium",
+    });
+
+    await db.insert(issueComments).values({
+      id: seedCommentId,
+      companyId,
+      issueId,
+      body: "Seed comment",
+      createdAt: new Date("2026-03-26T10:00:00.000Z"),
+      updatedAt: new Date("2026-03-26T10:00:00.000Z"),
+    });
+
+    const anchor = await svc.addComment(
+      issueId,
+      "Production-inserted anchor",
+      { userId: "local-board" },
+    );
+
+    const throughComments = await svc.listComments(issueId, {
+      throughCommentId: anchor.id,
+      order: "asc",
+      limit: 50,
+    });
+    expect(throughComments.map((comment) => comment.id)).toEqual([
+      seedCommentId,
+      anchor.id,
+    ]);
+
+    const afterComments = await svc.listComments(issueId, {
+      afterCommentId: anchor.id,
+      order: "asc",
+      limit: 50,
+    });
+    expect(afterComments.map((comment) => comment.id)).toEqual([]);
+  });
+
   it("bounds a comment page with after and through cursors together", async () => {
     const companyId = randomUUID();
     const issueId = randomUUID();
