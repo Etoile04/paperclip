@@ -2785,7 +2785,10 @@ export {
   rewriteUrlHostToLoopback,
 } from "./runtime-exposure/loopback-bind.js";
 export { ACCOUNT_HANDLE_MAX_LENGTH, toAccountHandle } from "./account-handle.js";
-export type { ExecutionContinuationEnvelope } from "./types/execution-continuation.js";
+export type {
+  ExecutionContinuationEnvelope,
+  ExecutionContinuationHistoryDigestEntry,
+} from "./types/execution-continuation.js";
 export type { ExecutionProjection, ExecutionReconciliation, ExecutionBlocker } from "./types/execution-projection.js";
 
 export { EXECUTION_RECONCILIATION_CAUSES, requiresExecutionReconciliation } from "./types/execution-projection.js";
