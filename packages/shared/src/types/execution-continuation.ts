@@ -1,3 +1,19 @@
+/**
+ * One digest line for a comment excluded from the verbatim wake tail
+ * (summarized_history coverage). The full body stays one API fetch away via
+ * `GET /api/issues/{issueId}/comments?after=summaryThroughCommentId&order=asc`.
+ */
+export interface ExecutionContinuationHistoryDigestEntry {
+  id: string;
+  authorType: string;
+  authorId: string | null;
+  createdByRunId?: string | null;
+  createdAt: string;
+  deleted: boolean;
+  /** First 220 characters of the body, or "[deleted]"; omitted once the digest budget is spent. */
+  excerpt?: string;
+}
+
 /** Server-authored context. Each message retains its author and trust boundary. */
 export interface ExecutionContinuationEnvelope {
   version: 1;
@@ -59,10 +75,16 @@ export interface ExecutionContinuationEnvelope {
     result: unknown;
   }>;
   unresolvedInteractionIds: string[];
+  /**
+   * Deterministic digest of every comment excluded from the verbatim `messages`
+   * tail. Ordered oldest to newest. Present only under summarized_history
+   * coverage; the tail budgets bound the serialized envelope size.
+   */
+  historyDigest?: ExecutionContinuationHistoryDigestEntry[];
   coverage: {
-    kind: "full_task_history" | "task_history_delta";
+    kind: "full_task_history" | "task_history_delta" | "summarized_history";
     baseRunId?: string;
     throughCommentId: string | null;
-    summaryThroughCommentId: null;
+    summaryThroughCommentId: string | null;
   };
 }

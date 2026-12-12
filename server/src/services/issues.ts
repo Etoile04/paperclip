@@ -11102,6 +11102,52 @@ export function issueService(db: Db) {
                 (blockedByIssueIds !== undefined || issueData.unblockDescriptor !== undefined)))) {
           patch.statusVersion = sql`${issues.statusVersion} + 1` as unknown as number;
         }
+        // NFM-6176 monitor preservation: executionPolicy is a read-modify-write
+        // hazard for concurrently armed monitors. A policy object sent without a
+        // monitor block means "leave the armed monitor alone", and only an
+        // explicit null (or explicit monitor: null) clears the arm. The baseline
+        // is the row-locked re-read above, so an arm that landed between this
+        // request's initial read and this write still survives. Explicit clears
+        // null the scheduler columns in the same write so the row never carries
+        // an armed nextCheckAt behind a cleared policy (a stale nextCheckAt
+        // suppresses continuation seeding with no live monitor behind it).
+        if (patch.executionPolicy !== undefined) {
+          const incomingPolicy = patch.executionPolicy;
+          const incomingMonitor =
+            incomingPolicy && typeof incomingPolicy === "object" && !Array.isArray(incomingPolicy)
+              ? (incomingPolicy as Record<string, unknown>).monitor
+              : undefined;
+          const armedMonitor =
+            receiptExisting.executionPolicy &&
+            typeof receiptExisting.executionPolicy === "object" &&
+            !Array.isArray(receiptExisting.executionPolicy)
+              ? (receiptExisting.executionPolicy as Record<string, unknown>).monitor
+              : undefined;
+          if (incomingPolicy === null || incomingMonitor === null) {
+            patch.monitorNextCheckAt = null;
+            patch.monitorWakeRequestedAt = null;
+            if (incomingPolicy !== null) {
+              const { monitor: _explicitlyCleared, ...restPolicy } =
+                incomingPolicy as Record<string, unknown>;
+              patch.executionPolicy = restPolicy;
+            }
+          } else if (
+            incomingPolicy !== null &&
+            incomingMonitor === undefined &&
+            armedMonitor !== undefined &&
+            armedMonitor !== null &&
+            // A caller that explicitly manages monitorNextCheckAt in the same
+            // patch (the route transition layer's managed clears and strips)
+            // owns monitor semantics itself; only verbatim policy rewrites are
+            // upgraded to monitor-preserving here.
+            patch.monitorNextCheckAt === undefined
+          ) {
+            patch.executionPolicy = {
+              ...(incomingPolicy as Record<string, unknown>),
+              monitor: armedMonitor,
+            };
+          }
+        }
         const updated = await tx
           .update(issues)
           .set(patch)
