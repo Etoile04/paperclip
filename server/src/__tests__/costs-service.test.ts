@@ -785,9 +785,11 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
     const harnessRunId = randomUUID();
     const siblingRunId = randomUUID();
     const livePartialRunId = randomUUID();
+    const columnOnlyRunId = randomUUID();
 
     await db.insert(heartbeatRuns).values([
-      // 60s run linked to root via contextSnapshot.issueId
+      // 60s run linked to root via context_issue_id (mirrors
+      // contextSnapshot.issueId, as the write path maintains both since 0317)
       {
         id: linkedViaContextRunId,
         companyId,
@@ -797,6 +799,7 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
         startedAt: new Date("2026-04-10T00:00:00.000Z"),
         finishedAt: new Date("2026-04-10T00:01:00.000Z"),
         contextSnapshot: { issueId: rootIssueId },
+        contextIssueId: rootIssueId,
       },
       // 120s run linked to child via activity_log
       {
@@ -818,6 +821,7 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
         startedAt: new Date("2026-04-10T00:10:00.000Z"),
         finishedAt: new Date("2026-04-10T00:10:30.000Z"),
         contextSnapshot: { issueId: grandchildIssueId },
+        contextIssueId: grandchildIssueId,
       },
       // 45s harness run under root - should be excluded from visible issue tree rollups
       {
@@ -829,6 +833,7 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
         startedAt: new Date("2026-04-10T00:15:00.000Z"),
         finishedAt: new Date("2026-04-10T00:15:45.000Z"),
         contextSnapshot: { issueId: harnessIssueId },
+        contextIssueId: harnessIssueId,
       },
       // sibling run NOT under root – should be excluded
       {
@@ -840,6 +845,7 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
         startedAt: new Date("2026-04-10T00:20:00.000Z"),
         finishedAt: new Date("2026-04-10T00:21:00.000Z"),
         contextSnapshot: { issueId: siblingIssueId },
+        contextIssueId: siblingIssueId,
       },
       // Still-running run on child (no finishedAt) – should contribute (now - startedAt)
       {
@@ -850,6 +856,21 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
         status: "running",
         startedAt: new Date(Date.now() - 5_000),
         contextSnapshot: { issueId: childIssueId },
+        contextIssueId: childIssueId,
+      },
+      // 15s run linked to child ONLY via context_issue_id (NFM-6203: the
+      // summary reads the maintained linkage column instead of re-extracting
+      // the TOASTed context_snapshot per row)
+      {
+        id: columnOnlyRunId,
+        companyId,
+        agentId,
+        invocationSource: "on_demand",
+        status: "completed",
+        startedAt: new Date("2026-04-10T00:25:00.000Z"),
+        finishedAt: new Date("2026-04-10T00:25:15.000Z"),
+        contextSnapshot: {},
+        contextIssueId: childIssueId,
       },
     ]);
 
@@ -868,23 +889,24 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
     const summary = await costs.issueTreeSummary(companyId, rootIssueId);
 
     expect(summary.issueCount).toBe(3);
-    // 3 finished runs in tree (root, child via activity, grandchild) + 1 live run
-    expect(summary.runCount).toBe(4);
-    // 60s + 120s + 30s = 210s = 210_000ms from finished runs.
+    // 4 finished runs in tree (root, child via activity, grandchild, child via
+    // context_issue_id) + 1 live run
+    expect(summary.runCount).toBe(5);
+    // 60s + 120s + 30s + 15s = 225s = 225_000ms from finished runs.
     // Live run adds ~5_000ms; allow some slack so the assertion isn't flaky.
-    expect(summary.runtimeMs).toBeGreaterThanOrEqual(210_000 + 4_000);
-    expect(summary.runtimeMs).toBeLessThan(210_000 + 60_000);
+    expect(summary.runtimeMs).toBeGreaterThanOrEqual(225_000 + 4_000);
+    expect(summary.runtimeMs).toBeLessThan(225_000 + 60_000);
 
-    // excludeRoot drops the root issue's own runs (the 60s contextSnapshot run)
+    // excludeRoot drops the root issue's own runs (the 60s root run)
     // while keeping the child + grandchild runs and any live child run.
     const descendantsOnly = await costs.issueTreeSummary(companyId, rootIssueId, {
       excludeRoot: true,
     });
     expect(descendantsOnly.issueCount).toBe(2);
-    expect(descendantsOnly.runCount).toBe(3);
-    // 120s + 30s = 150s + ~5s live run
-    expect(descendantsOnly.runtimeMs).toBeGreaterThanOrEqual(150_000 + 4_000);
-    expect(descendantsOnly.runtimeMs).toBeLessThan(150_000 + 60_000);
+    expect(descendantsOnly.runCount).toBe(4);
+    // 120s + 30s + 15s = 165s + ~5s live run
+    expect(descendantsOnly.runtimeMs).toBeGreaterThanOrEqual(165_000 + 4_000);
+    expect(descendantsOnly.runtimeMs).toBeLessThan(165_000 + 60_000);
   });
 
   it("aggregates finance event sums above int32 without raising Postgres integer overflow", async () => {

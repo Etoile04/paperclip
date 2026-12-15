@@ -200,6 +200,15 @@ export function costService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
         )
       `;
 
+      // NFM-6203: the context-linkage arm reads the denormalized
+      // context_issue_id column (0317, maintained by the write path) instead
+      // of re-extracting context_snapshot ->> 'issueId' per row. The snapshot
+      // is a large TOASTed jsonb, so at 60k+ runs the old arm paid a full
+      // detoast across every company run (~67 s / ~2.25 GB of TOAST reads per
+      // summary on the affected instance, EXPLAIN ANALYZE 2026-12-15); the
+      // plain-column arm is detoast-free. Rows whose column is NULL because
+      // the pre-0317 binary never maintained it are intentionally not
+      // matched; the idempotent 0317 backfill heals them.
       const runSummarySql = sql`
         WITH RECURSIVE issue_tree(id) AS (
           ${cteSeedText}
@@ -218,7 +227,7 @@ export function costService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
         WHERE ${heartbeatRuns.companyId} = ${companyId}
           AND ${heartbeatRuns.startedAt} IS NOT NULL
           AND (
-            ${heartbeatRuns.contextSnapshot} ->> 'issueId' IN (SELECT id FROM issue_tree)
+            ${heartbeatRuns.contextIssueId} IN (SELECT id FROM issue_tree)
             OR EXISTS (
               SELECT 1
               FROM ${activityLog}
