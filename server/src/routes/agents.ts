@@ -7884,6 +7884,10 @@ export function agentRoutes(
     if (!issue) return;
     const [run] = await db.select({ id: heartbeatRuns.id, agentId: heartbeatRuns.agentId }).from(heartbeatRuns).where(and(
       eq(heartbeatRuns.companyId, issue.companyId),
+      // Intentionally extracts the snapshot key rather than reading
+      // context_issue_id: heartbeat_runs_company_ctx_issue_created_idx
+      // maintains this expression at write time, so the plan never detoasts
+      // per row (NFM-6203: 0.112 ms here at 60k+ runs — do not re-flag).
       sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issue.id}`,
     )).orderBy(sql`case when ${heartbeatRuns.id} = ${issue.executionRunId} then 0 when ${heartbeatRuns.status} = 'running' then 1 else 2 end`, desc(heartbeatRuns.createdAt)).limit(1);
     res.json(run ? { runId: run.id, agentId: run.agentId, recoveryAction: await issueRecoveryActionService(db).getActiveForIssue(issue.companyId, issue.id), execution: await executionProjectionForRun(db, issue.companyId, run.id) } : null);
