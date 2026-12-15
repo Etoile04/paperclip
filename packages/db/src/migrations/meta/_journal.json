@@ -2192,6 +2192,13 @@
       "when": 1788902405443,
       "tag": "0314_heartbeat_runs_secret_redaction_issue_index",
       "breakpoints": true
+    },
+    {
+      "idx": 316,
+      "version": "7",
+      "when": 1797327486964,
+      "tag": "0316_upstream_index_parity_adoption",
+      "breakpoints": true
     }
   ]
 }
