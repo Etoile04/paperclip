@@ -226,6 +226,30 @@ When authoring migrations or one-time backfills:
 - Split schema changes, index creation, and data backfill into separate phases so each step has clear locking and rollback behavior.
 - Treat the `check:migrations` CI gate as the enforcement backstop for these rules. If it flags a migration, rewrite the migration or add a suppression comment with the indexed predicate, batch bound, and reason the remaining scan is safe.
 
+## Migration/index parity gate
+
+Drizzle's migration journal reconciles by hash, so a chain that was re-authored (renumbered, squashed, or adopted from upstream in a different shape) hashes cleanly against a database migrated by an older chain generation. That means journal reconciliation cannot see schema-object drift: an index a chain declares may be missing from the live database while every migration check passes. This instance has been bitten by exactly that class twice (NFM-6188, and the upstream `0345` statement-2 index whose absence cost a ~4 s seq scan per affected request — see the NFM-6196 parity audit).
+
+The parity gate compares schema objects, not journal rows, and is strictly read-only (catalog `SELECT`s only):
+
+- **Where it runs**
+  - **Server boot, post-migrate**: whenever `ensureMigrations` applies pending migrations, the gate runs immediately after `applyPendingMigrations` succeeds. On unbaselined true-missing findings it throws, so an upgrade cannot start against a schema that does not match the chain the build ships. Boots that apply no migrations do not re-run the gate; use the command below for on-demand checks.
+  - **On demand**: `pnpm db:parity` (or `pnpm --filter @paperclipai/db exec tsx src/check-index-parity.ts --database-url <url> --upstream-ref <gitref-or-sha>`). Exit 0 = no actionable true-missing findings, 1 = actionable true-missing findings, 2 = usage/connection error.
+  - **`pnpm db:migrate`**: the manual/dev path reports findings as warnings; it never fails the migrate.
+- **What it compares**
+  - The build's migration chain (`packages/db/src/migrations`) vs the live database (`pg_index`, `pg_tables`, `pg_constraint`).
+  - Optionally the upstream chain (`paperclipai/paperclip` master ref in this fork's checkout, or a pinned snapshot sha/dir) — this is the only way to see a gap like upstream `0345` statement 2, which lived in an upstream migration this fork had not adopted. Refresh the upstream ref before relying on the upstream classes; the report prints the upstream tip commit and date so staleness is visible, and says so explicitly when no upstream reference is available.
+- **Classification**
+  - `TRUE-MISSING` — a chain index absent from an existing table. The hazard class; unbaselined findings fail the gate and the boot.
+  - `INAPPLICABLE` — a chain index whose table does not exist in this database (future features). Reported, never fatal.
+  - `LIVE-ONLY` — a live index with no chain source and no constraint backing. Partition-local indexes and indexes created `CONCURRENTLY` ahead of their declaring migration live here.
+  - `UPSTREAM-ONLY` — an upstream index on a table that exists here, present in neither chain nor live. The exact incident signature; warn class (exit stays 0), listed in every report.
+- **Baseline** — `packages/db/src/index-parity-baseline.ts` is the reviewed allowlist of by-design divergences (dated; each entry carries a reason). Entries are matched by stable ids derived from `(rule, source, table, index)`. When a chain re-authoring renames files or indexes, affected ids stop resolving and the report lists them as stale baseline ids — that is the signal to re-review and refresh. Regenerate the raw entry list with `pnpm --filter @paperclipai/db exec tsx src/check-index-parity.ts --write-baseline --database-url <url>`, review and describe each entry, then fold it into the baseline file.
+- **Escape hatch** — set `PAPERCLIP_INDEX_PARITY_GATE=warn` to downgrade the boot gate to warnings, or `off` to disable it entirely. `pnpm db:migrate` also honors `off`.
+- **Upgrade/release checklist step (upstream freshness)** — the default upstream ref is only as fresh as the last local fetch: a stale `upstream/master` cannot see newly-landed upstream index migrations, which is exactly the class this gate exists to catch (upstream `0345` statement 2 predated every local fetch that missed it). Before an upgrade or release, run `git fetch upstream` in the engine checkout (or pin a known-good upstream sha via `PAPERCLIP_INDEX_PARITY_UPSTREAM_REF=<sha>`, or ship a snapshot dir with the build and pass `--upstream-dir`), then re-run `pnpm db:parity` and read the upstream tip/date line in the report before trusting a green verdict.
+
+See `doc/plans/2026-12-15-index-parity-gate-adr.md` for the decision record.
+
 ## Migration snapshots
 
 `drizzle-kit generate` diffs `packages/db/src/schema/` against the newest snapshot in `packages/db/src/migrations/meta/`. That snapshot must describe the schema that every migration produces when they run in order. A snapshot that drifts from the schema makes the *next* migration wrong, because `generate` folds the drift into it. The drift can add a column that an earlier migration already created, which makes that migration fail on a fresh database. It can also drop a column that the schema still uses.

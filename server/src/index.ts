@@ -35,6 +35,7 @@ import {
   getPostgresDataDirectory,
   inspectMigrations,
   applyPendingMigrations,
+  runIndexParityGate,
   createEmbeddedPostgresLogBuffer,
   prepareEmbeddedPostgresNativeRuntime,
   reconcilePendingMigrationHistory,
@@ -308,6 +309,7 @@ async function startServerWithDatabaseTeardown(
   
       logger.info({ pendingMigrations: state.pendingMigrations }, `Applying ${state.pendingMigrations.length} pending migrations for ${label}`);
       await applyPendingMigrations(connectionString);
+      await runIndexParityGate({ connectionString, logger });
       return "applied (pending migrations)";
     }
   
@@ -329,6 +331,7 @@ async function startServerWithDatabaseTeardown(
 
     logger.info({ pendingMigrations: state.pendingMigrations }, `Applying ${state.pendingMigrations.length} pending migrations for ${label}`);
     await applyPendingMigrations(connectionString);
+    await runIndexParityGate({ connectionString, logger });
     return "applied (pending migrations)";
   }
   
