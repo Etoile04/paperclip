@@ -7882,6 +7882,14 @@ export function agentRoutes(
   router.get("/issues/:issueId/execution", async (req, res) => {
     const issue = await getAccessibleResource(req, res, issueService(db).getById(req.params.issueId as string), "Issue not found");
     if (!issue) return;
+    // NFM-6203: keep this filter as the exact `context_snapshot ->> 'issueId'`
+    // expression. It is served by the heartbeat_runs_company_ctx_issue_created_idx
+    // expression index — the extraction is maintained at write time, so this
+    // lookup never detoasts the TOASTed snapshot per row at query time and
+    // stays ms-class as heartbeat_runs grows (0.112ms measured at 60k rows).
+    // Rewriting it to any other shape (the context_issue_id column, an OR
+    // across arms, etc.) silently drops that index unless a matching index is
+    // added — re-run EXPLAIN (ANALYZE, BUFFERS) if this filter ever changes.
     const [run] = await db.select({ id: heartbeatRuns.id, agentId: heartbeatRuns.agentId }).from(heartbeatRuns).where(and(
       eq(heartbeatRuns.companyId, issue.companyId),
       sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issue.id}`,

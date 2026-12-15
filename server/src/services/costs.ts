@@ -200,6 +200,12 @@ export function costService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
         )
       `;
 
+      // NFM-6203: the run filter reads the write-time-maintained
+      // context_issue_id column, NOT `context_snapshot ->> 'issueId'`. Per-row
+      // references to the TOASTed jsonb force a full document detoast for every
+      // candidate run (67s measured at 60k rows vs 155ms via the column).
+      // NULLs fail the IN on both shapes — key-absent and column-null are
+      // equivalent here (see NFM-6200's linkage contract).
       const runSummarySql = sql`
         WITH RECURSIVE issue_tree(id) AS (
           ${cteSeedText}
@@ -218,7 +224,7 @@ export function costService(db: Db, budgetHooks: BudgetServiceHooks = {}) {
         WHERE ${heartbeatRuns.companyId} = ${companyId}
           AND ${heartbeatRuns.startedAt} IS NOT NULL
           AND (
-            ${heartbeatRuns.contextSnapshot} ->> 'issueId' IN (SELECT id FROM issue_tree)
+            ${heartbeatRuns.contextIssueId} IN (SELECT id FROM issue_tree)
             OR EXISTS (
               SELECT 1
               FROM ${activityLog}

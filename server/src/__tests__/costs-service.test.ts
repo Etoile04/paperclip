@@ -3,7 +3,8 @@ import request from "supertest";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { afterAll, afterEach, beforeAll } from "vitest";
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { eq, type SQL } from "drizzle-orm";
+import { PgDialect } from "drizzle-orm/pg-core";
 import {
   createDb,
   companies,
@@ -797,6 +798,7 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
         startedAt: new Date("2026-04-10T00:00:00.000Z"),
         finishedAt: new Date("2026-04-10T00:01:00.000Z"),
         contextSnapshot: { issueId: rootIssueId },
+        contextIssueId: rootIssueId,
       },
       // 120s run linked to child via activity_log
       {
@@ -818,6 +820,7 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
         startedAt: new Date("2026-04-10T00:10:00.000Z"),
         finishedAt: new Date("2026-04-10T00:10:30.000Z"),
         contextSnapshot: { issueId: grandchildIssueId },
+        contextIssueId: grandchildIssueId,
       },
       // 45s harness run under root - should be excluded from visible issue tree rollups
       {
@@ -829,6 +832,7 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
         startedAt: new Date("2026-04-10T00:15:00.000Z"),
         finishedAt: new Date("2026-04-10T00:15:45.000Z"),
         contextSnapshot: { issueId: harnessIssueId },
+        contextIssueId: harnessIssueId,
       },
       // sibling run NOT under root – should be excluded
       {
@@ -840,6 +844,7 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
         startedAt: new Date("2026-04-10T00:20:00.000Z"),
         finishedAt: new Date("2026-04-10T00:21:00.000Z"),
         contextSnapshot: { issueId: siblingIssueId },
+        contextIssueId: siblingIssueId,
       },
       // Still-running run on child (no finishedAt) – should contribute (now - startedAt)
       {
@@ -850,6 +855,7 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
         status: "running",
         startedAt: new Date(Date.now() - 5_000),
         contextSnapshot: { issueId: childIssueId },
+        contextIssueId: childIssueId,
       },
     ]);
 
@@ -885,6 +891,73 @@ describeEmbeddedPostgres("cost and finance aggregate overflow handling", () => {
     // 120s + 30s = 150s + ~5s live run
     expect(descendantsOnly.runtimeMs).toBeGreaterThanOrEqual(150_000 + 4_000);
     expect(descendantsOnly.runtimeMs).toBeLessThan(150_000 + 60_000);
+  });
+
+  it("run summary reads the denormalized context_issue_id column instead of detoasting context_snapshot (NFM-6203)", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const rootIssueId = randomUUID();
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Paperclip",
+      issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "Run Summary Agent",
+      role: "engineer",
+      status: "active",
+      adapterType: "codex_local",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    });
+    await db.insert(issues).values({
+      id: rootIssueId,
+      companyId,
+      title: "Shape Root",
+      status: "in_progress",
+      priority: "medium",
+      issueNumber: 1,
+      identifier: "TST-1",
+    });
+    await db.insert(heartbeatRuns).values({
+      id: randomUUID(),
+      companyId,
+      agentId,
+      invocationSource: "on_demand",
+      status: "completed",
+      startedAt: new Date("2026-04-10T00:00:00.000Z"),
+      finishedAt: new Date("2026-04-10T00:01:00.000Z"),
+      contextSnapshot: { issueId: rootIssueId },
+      contextIssueId: rootIssueId,
+    });
+
+    // Capture the raw SQL the service hands to db.execute: with 60k+ rows the
+    // run summary must filter on the write-time-maintained context_issue_id
+    // column, never on `context_snapshot ->> 'issueId'` — every per-row
+    // reference to the TOASTed jsonb pays a full document decompression
+    // (67s measured at 60k rows; NFM-6203).
+    const executeSpy = vi.spyOn(db, "execute");
+    let runSummarySqlTexts: string[] = [];
+    try {
+      await costs.issueTreeSummary(companyId, rootIssueId);
+      // Render before mockRestore — vitest 4's restore clears mock.calls.
+      const dialect = new PgDialect();
+      runSummarySqlTexts = executeSpy.mock.calls
+        .map(([query]) => dialect.sqlToQuery(query as SQL).sql)
+        .filter((sqlText) => sqlText.includes("issue_tree"));
+    } finally {
+      executeSpy.mockRestore();
+    }
+    expect(runSummarySqlTexts.length).toBeGreaterThan(0);
+    for (const sqlText of runSummarySqlTexts) {
+      expect(sqlText).toContain('"context_issue_id"');
+      expect(sqlText).not.toContain('"context_snapshot"');
+    }
   });
 
   it("aggregates finance event sums above int32 without raising Postgres integer overflow", async () => {
