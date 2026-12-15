@@ -333,7 +333,7 @@ describeEmbeddedPostgres("applyPendingMigrations", () => {
   );
 
   it(
-    "bootstraps a fresh database through migration 0126 with account.issuer in place",
+    "bootstraps a fresh database through migration 0307 with account.issuer in place",
     async () => {
       const connectionString = await createTempDatabase();
 
@@ -361,7 +361,7 @@ describeEmbeddedPostgres("applyPendingMigrations", () => {
   );
 
   it(
-    "replays migration 0126 safely when its schema changes already exist",
+    "replays migration 0307 safely when its schema changes already exist",
     async () => {
       const connectionString = await createTempDatabase();
 
@@ -370,7 +370,7 @@ describeEmbeddedPostgres("applyPendingMigrations", () => {
       const sql = postgres(connectionString, { max: 1, onnotice: () => {} });
       try {
         const codifyHash = await migrationHash(
-          "0126_codify_20260908_emergency_schema_patches.sql",
+          "0307_codify_20260908_emergency_schema_patches.sql",
         );
 
         await sql.unsafe(
@@ -383,7 +383,7 @@ describeEmbeddedPostgres("applyPendingMigrations", () => {
       const pendingState = await inspectMigrations(connectionString);
       expect(pendingState).toMatchObject({
         status: "needsMigrations",
-        pendingMigrations: ["0126_codify_20260908_emergency_schema_patches.sql"],
+        pendingMigrations: ["0307_codify_20260908_emergency_schema_patches.sql"],
         reason: "pending-migrations",
       });
 
