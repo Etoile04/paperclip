@@ -2185,6 +2185,13 @@
       "when": 1788902405442,
       "tag": "0313_agent_error_entered_at",
       "breakpoints": true
+    },
+    {
+      "idx": 314,
+      "version": "7",
+      "when": 1788902405443,
+      "tag": "0314_heartbeat_runs_secret_redaction_issue_index",
+      "breakpoints": true
     }
   ]
 }

@@ -1,0 +1,13 @@
+-- NFM-6195: valuesForIssue() resolves the per-issue secret-redaction registry
+-- with an OR over two JSONB branches:
+--   context_snapshot ->> 'issueId' = $2  OR  context_snapshot -> 'paperclipIssue' ->> 'id' = $3
+-- 0209 indexed only the first branch, so the un-indexed branch degenerated the
+-- whole OR into a full seq scan of heartbeat_runs that detoasts every run
+-- snapshot for the company (60k runs / ~3.3 GB TOAST on the affected instance
+-- = a fixed ~12 s paid by every comments-touching route, size-independent).
+-- Mirrors the 0209 sibling expression indexes so the planner can BitmapOr both
+-- branches at real row counts. The index definition matches upstream master's
+-- migration 0345 byte-for-byte (DESC NULLS LAST included) so a future rebase
+-- of that migration stays a no-op. The affected live instance received this
+-- exact index out-of-band via CREATE INDEX CONCURRENTLY on 2026-12-15.
+CREATE INDEX IF NOT EXISTS "heartbeat_runs_company_ctx_paperclip_issue_created_idx" ON "heartbeat_runs" USING btree ("company_id", ("context_snapshot" -> 'paperclipIssue' ->> 'id'), "created_at" DESC NULLS LAST);--> statement-breakpoint
