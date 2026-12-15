@@ -9,6 +9,7 @@ import { and, desc, eq, isNull, sql } from "drizzle-orm";
 import {
   agentTaskSessions,
   agentWakeupRequests,
+  contextLinkageFromSnapshot,
   heartbeatRuns,
   issueComments,
   issueTreeHolds,
@@ -273,7 +274,7 @@ export async function prepareConversationTurn(
     };
     await tx
       .update(heartbeatRuns)
-      .set({ contextSnapshot: next })
+      .set({ contextSnapshot: next, ...contextLinkageFromSnapshot(next) })
       .where(eq(heartbeatRuns.id, run.id));
     return { context: next, reset, conversation: true };
   });

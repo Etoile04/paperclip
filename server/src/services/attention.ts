@@ -1662,7 +1662,9 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
       }
 
       const failedRows = await listAttentionExhaustedRuns(db, companyId);
-      const failedIssueIds = failedRows.map((row) => readRunIssueId(row.contextSnapshot));
+      const failedIssueIds = failedRows.map((row) =>
+        readRunIssueId({ issueId: row.contextIssueId, taskId: row.contextTaskId }),
+      );
       const failedAgentIds = [...new Set(failedRows.map((row) => row.agentId))];
       const oldestFailedRunCreatedAt = failedRows.reduce<Date | null>((oldest, row) => {
         if (!oldest || row.createdAt < oldest) return row.createdAt;
@@ -1675,15 +1677,18 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           failedIssueIds,
         ),
         issueImageMap(db, companyId, failedIssueIds),
+        // NFM-6200: read the denormalized linkage columns instead of
+        // extracting from context_snapshot — a jsonb extract detoasts the
+        // whole TOASTed snapshot per matched row, which put every feed build
+        // into the seconds band once the wide (oldest-failed-run) watermark
+        // spanned tens of thousands of runs.
         oldestFailedRunCreatedAt && failedAgentIds.length > 0
           ? db
             .select({
               agentId: heartbeatRuns.agentId,
               createdAt: heartbeatRuns.createdAt,
-              // Project just the ids readRunIssueId needs; pulling the whole
-              // context_snapshot detoasts megabytes per feed build.
-              runIssueId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'issueId'`,
-              runTaskId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'taskId'`,
+              runIssueId: heartbeatRuns.contextIssueId,
+              runTaskId: heartbeatRuns.contextTaskId,
             })
             .from(heartbeatRuns)
             .where(and(
@@ -1703,7 +1708,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
         }
       }
       for (const run of failedRows) {
-        const issueId = readRunIssueId(run.contextSnapshot);
+        const issueId = readRunIssueId({ issueId: run.contextIssueId, taskId: run.contextTaskId });
         const runKey = `${run.agentId}:${issueId ?? ""}`;
         const hasNewerRun = (latestRunCreatedAtByKey.get(runKey)?.getTime() ?? 0) > run.createdAt.getTime();
         if (hasNewerRun) continue;

@@ -91,7 +91,7 @@ describeEmbeddedPostgres("activity service", () => {
       expect((await service.getById(task.id))?.workMode).toBe(workMode);
     }
     const runId = randomUUID();
-    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "succeeded", contextSnapshot: { issueId: task.id }, resultJson: { summary: "I will inspect the repository next." } });
+    await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, status: "succeeded", contextSnapshot: { issueId: task.id }, contextIssueId: task.id, resultJson: { summary: "I will inspect the repository next." } });
     const expected = workMode === "planning" ? "advanced" : "plan_only";
     await waitForIssueRun(activityService(db), companyId, task.id, run => run.runId === runId && run.livenessState === expected);
     expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId)))[0].livenessState).toBe(expected);
@@ -183,7 +183,7 @@ describeEmbeddedPostgres("activity service", () => {
       status: errorCode ? "failed" : "succeeded",
       errorCode,
       error: "provider-error".repeat(200),
-      contextSnapshot: { issueId },
+      contextSnapshot: { issueId }, contextIssueId: issueId,
       usageJson: {
         inputTokens: 11,
         output_tokens: 7,
@@ -299,7 +299,7 @@ describeEmbeddedPostgres("activity service", () => {
       status: "succeeded",
       startedAt: new Date("2026-04-18T20:00:00.000Z"),
       finishedAt: completedAt,
-      contextSnapshot: { issueId },
+      contextSnapshot: { issueId }, contextIssueId: issueId,
       resultJson: {
         summary: "Finished the implementation.",
       },
@@ -393,7 +393,7 @@ describeEmbeddedPostgres("activity service", () => {
         status: "succeeded",
         startedAt: new Date("2026-04-18T20:00:00.000Z"),
         finishedAt: new Date("2026-04-18T20:02:00.000Z"),
-        contextSnapshot: { issueId },
+        contextSnapshot: { issueId }, contextIssueId: issueId,
         resultJson: {
           summary: "Next steps:\n- inspect files",
         },
@@ -408,7 +408,7 @@ describeEmbeddedPostgres("activity service", () => {
         status: "succeeded",
         startedAt: new Date("2026-04-18T20:05:00.000Z"),
         finishedAt: createdAt,
-        contextSnapshot: { issueId },
+        contextSnapshot: { issueId }, contextIssueId: issueId,
         resultJson: {
           summary: "Updated the plan document.",
         },
@@ -515,7 +515,7 @@ describeEmbeddedPostgres("activity service", () => {
       status: "succeeded",
       startedAt: new Date("2026-04-18T20:10:00.000Z"),
       finishedAt: createdAt,
-      contextSnapshot: { issueId },
+      contextSnapshot: { issueId }, contextIssueId: issueId,
       resultJson: {
         summary: "Next steps:\n- inspect files",
       },
@@ -573,5 +573,109 @@ describeEmbeddedPostgres("activity service", () => {
       livenessReason: "Run described runnable future work without concrete action evidence",
       lastUsefulActionAt: null,
     });
+  });
+
+  // NFM-6200: runsForIssue splits the historical snapshot-OR-activity_log
+  // filter into two index-served branches and merges. Pin the union
+  // semantics: a run linked by either path appears exactly once, ordered
+  // newest-first; runs of other issues never leak in.
+  it("merges snapshot-linked and activity-linked runs for an issue without duplicates", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const issueId = randomUUID();
+    const otherIssueId = randomUUID();
+    const snapshotOnlyRunId = randomUUID();
+    const activityOnlyRunId = randomUUID();
+    const bothLinkedRunId = randomUUID();
+    const otherIssueRunId = randomUUID();
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Paperclip",
+      issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "CodexCoder",
+      role: "engineer",
+      status: "idle",
+      adapterType: "codex_local",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    });
+    await db.insert(heartbeatRuns).values([
+      {
+        id: snapshotOnlyRunId,
+        companyId,
+        agentId,
+        invocationSource: "assignment",
+        status: "succeeded",
+        contextSnapshot: { issueId },
+        contextIssueId: issueId,
+        createdAt: new Date("2026-04-18T20:00:00.000Z"),
+        updatedAt: new Date("2026-04-18T20:00:00.000Z"),
+      },
+      {
+        id: activityOnlyRunId,
+        companyId,
+        agentId,
+        invocationSource: "assignment",
+        status: "succeeded",
+        contextSnapshot: { wakeReason: "timer" },
+        createdAt: new Date("2026-04-18T20:03:00.000Z"),
+        updatedAt: new Date("2026-04-18T20:03:00.000Z"),
+      },
+      {
+        id: bothLinkedRunId,
+        companyId,
+        agentId,
+        invocationSource: "assignment",
+        status: "succeeded",
+        contextSnapshot: { issueId },
+        contextIssueId: issueId,
+        createdAt: new Date("2026-04-18T20:06:00.000Z"),
+        updatedAt: new Date("2026-04-18T20:06:00.000Z"),
+      },
+      {
+        id: otherIssueRunId,
+        companyId,
+        agentId,
+        invocationSource: "assignment",
+        status: "succeeded",
+        contextSnapshot: { issueId: otherIssueId },
+        contextIssueId: otherIssueId,
+        createdAt: new Date("2026-04-18T20:09:00.000Z"),
+        updatedAt: new Date("2026-04-18T20:09:00.000Z"),
+      },
+    ]);
+    await db.insert(activityLog).values([
+      {
+        companyId,
+        actorType: "agent",
+        actorId: agentId,
+        action: "test.activity_linked",
+        entityType: "issue",
+        entityId: issueId,
+        runId: activityOnlyRunId,
+        createdAt: new Date("2026-04-18T20:03:01.000Z"),
+      },
+      {
+        companyId,
+        actorType: "agent",
+        actorId: agentId,
+        action: "test.both_linked",
+        entityType: "issue",
+        entityId: issueId,
+        runId: bothLinkedRunId,
+        createdAt: new Date("2026-04-18T20:06:01.000Z"),
+      },
+    ]);
+
+    const runs = await activityService(db).runsForIssue(companyId, issueId);
+
+    expect(runs.map((run) => run.runId)).toEqual([bothLinkedRunId, activityOnlyRunId, snapshotOnlyRunId]);
   });
 });

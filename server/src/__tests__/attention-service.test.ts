@@ -933,8 +933,8 @@ describeEmbeddedPostgres("attention service", () => {
       Array.from({ length: 6 }, () => randomUUID());
     const createdAt = new Date("2026-07-09T12:00:00.000Z");
     await db.insert(heartbeatRuns).values([
-      { id: failedId, companyId, agentId: workerId, status: "failed", contextSnapshot: { issueId, prompt: "x".repeat(32_000) } },
-      { id: timedOutId, companyId, agentId: workerId, status: "timed_out", contextSnapshot: { taskId, prompt: "y".repeat(32_000) } },
+      { id: failedId, companyId, agentId: workerId, status: "failed", contextSnapshot: { issueId, prompt: "x".repeat(32_000) }, contextIssueId: issueId },
+      { id: timedOutId, companyId, agentId: workerId, status: "timed_out", contextSnapshot: { taskId, prompt: "y".repeat(32_000) }, contextTaskId: taskId },
       { id: succeededId, companyId, agentId: workerId, status: "succeeded" },
       { id: terminatedId, companyId, agentId: reviewerId, status: "failed" },
       { id: foreignId, companyId: other.companyId, agentId: other.workerId, status: "failed" },
@@ -963,9 +963,11 @@ describeEmbeddedPostgres("attention service", () => {
     expect(rows).toHaveLength(2);
     expect(rows.find((row) => row.id === failedId)).toMatchObject({
       exhaustionMessage: "Bounded retry exhausted receipt 2500",
-      contextSnapshot: { issueId, taskId: null },
+      contextIssueId: issueId,
+      contextTaskId: null,
     });
-    expect(rows.find((row) => row.id === timedOutId)?.contextSnapshot).toEqual({ issueId: null, taskId });
+    expect(rows.find((row) => row.id === timedOutId)?.contextTaskId).toEqual(taskId);
+    expect(rows.find((row) => row.id === timedOutId)?.contextIssueId).toBeNull();
     expect(Buffer.byteLength(JSON.stringify(rows))).toBeLessThan(4096);
 
     const feed = await attentionService(db).list(companyId, {
@@ -996,6 +998,7 @@ describeEmbeddedPostgres("attention service", () => {
         status: "failed",
         error: "adapter failed",
         contextSnapshot: { issueId },
+        contextIssueId: issueId,
         createdAt: failedAt,
         updatedAt: failedAt,
         finishedAt: failedAt,
@@ -1007,6 +1010,7 @@ describeEmbeddedPostgres("attention service", () => {
         invocationSource: "automation",
         status: "succeeded",
         contextSnapshot: { issueId },
+        contextIssueId: issueId,
         createdAt: new Date("2026-07-09T12:01:00.000Z"),
         updatedAt: new Date("2026-07-09T12:01:00.000Z"),
         finishedAt: new Date("2026-07-09T12:01:00.000Z"),
@@ -1025,6 +1029,120 @@ describeEmbeddedPostgres("attention service", () => {
     const feed = await attentionService(db).list(companyId, { userId: "board-user" });
 
     expect(feed.items.filter((item) => item.sourceKind === "failed_run")).toEqual([]);
+  });
+
+  it("suppresses failed-run attention keyed through the denormalized taskId column", async () => {
+    const { companyId, workerId } = await seedCompany("ATK");
+    const taskId = await insertIssue({
+      companyId,
+      identifier: "ATK-1",
+      title: "Task-keyed recoverable work",
+      status: "in_progress",
+    });
+    const failedRunId = randomUUID();
+    const failedAt = new Date("2026-07-09T12:00:00.000Z");
+
+    // The failed run's linkage lives only under snapshot.taskId (no issueId),
+    // mirrored into context_task_id — the historical readRunIssueId fallback.
+    await db.insert(heartbeatRuns).values([
+      {
+        id: failedRunId,
+        companyId,
+        agentId: workerId,
+        invocationSource: "automation",
+        status: "failed",
+        error: "adapter failed",
+        contextSnapshot: { taskId },
+        contextTaskId: taskId,
+        createdAt: failedAt,
+        updatedAt: failedAt,
+        finishedAt: failedAt,
+      },
+      {
+        id: randomUUID(),
+        companyId,
+        agentId: workerId,
+        invocationSource: "automation",
+        status: "succeeded",
+        contextSnapshot: { taskId },
+        contextTaskId: taskId,
+        createdAt: new Date("2026-07-09T12:01:00.000Z"),
+        updatedAt: new Date("2026-07-09T12:01:00.000Z"),
+        finishedAt: new Date("2026-07-09T12:01:00.000Z"),
+      },
+    ]);
+    await db.insert(heartbeatRunEvents).values({
+      companyId,
+      runId: failedRunId,
+      agentId: workerId,
+      seq: 1,
+      eventType: "lifecycle",
+      message: "Bounded retry exhausted after 4 scheduled attempts; no further automatic retry will be queued",
+      createdAt: new Date("2026-07-09T12:00:01.000Z"),
+    });
+
+    const feed = await attentionService(db).list(companyId, { userId: "board-user" });
+
+    expect(feed.items.filter((item) => item.sourceKind === "failed_run")).toEqual([]);
+  });
+
+  it("keeps failed-run attention visible when linkage columns predate the backfill (fail-safe linger)", async () => {
+    // NFM-6200 drift contract: a row with a snapshot linkage but null columns
+    // (pre-0317 row on an instance whose backfill has not converged) reads as
+    // keyless, so it can never be marked superseded. Attention lingers — the
+    // safe direction — until the migration backfill fills the columns.
+    const { companyId, workerId } = await seedCompany("ATL");
+    const issueId = await insertIssue({
+      companyId,
+      identifier: "ATL-1",
+      title: "Unbackfilled linkage",
+      status: "in_progress",
+    });
+    const failedRunId = randomUUID();
+    const failedAt = new Date("2026-07-09T12:00:00.000Z");
+
+    await db.insert(heartbeatRuns).values([
+      {
+        id: failedRunId,
+        companyId,
+        agentId: workerId,
+        invocationSource: "automation",
+        status: "failed",
+        error: "adapter failed",
+        contextSnapshot: { issueId },
+        // columns intentionally absent: pre-backfill row
+        createdAt: failedAt,
+        updatedAt: failedAt,
+        finishedAt: failedAt,
+      },
+      {
+        id: randomUUID(),
+        companyId,
+        agentId: workerId,
+        invocationSource: "automation",
+        status: "succeeded",
+        contextSnapshot: { issueId },
+        contextIssueId: issueId,
+        createdAt: new Date("2026-07-09T12:01:00.000Z"),
+        updatedAt: new Date("2026-07-09T12:01:00.000Z"),
+        finishedAt: new Date("2026-07-09T12:01:00.000Z"),
+      },
+    ]);
+    await db.insert(heartbeatRunEvents).values({
+      companyId,
+      runId: failedRunId,
+      agentId: workerId,
+      seq: 1,
+      eventType: "lifecycle",
+      message: "Bounded retry exhausted after 4 scheduled attempts; no further automatic retry will be queued",
+      createdAt: new Date("2026-07-09T12:00:01.000Z"),
+    });
+
+    const feed = await attentionService(db).list(companyId, { userId: "board-user" });
+
+    const failures = feed.items.filter((item) => item.sourceKind === "failed_run");
+    expect(failures).toHaveLength(1);
+    expect(failures[0]?.subject.id).toBe(failedRunId);
   });
 
   it("enriches interaction details with project, workspace, plan metadata, and images", async () => {

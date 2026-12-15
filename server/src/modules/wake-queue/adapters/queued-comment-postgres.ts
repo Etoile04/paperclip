@@ -1,7 +1,7 @@
 import { and, eq, inArray } from "drizzle-orm";
 import { noteIssueListMutation } from "../../../lib/issue-list-freshness.js";
 import type { Db } from "@paperclipai/db";
-import { agentWakeupRequests, agents, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
+import { agentWakeupRequests, agents, contextLinkageFromSnapshot, heartbeatRuns, issueComments, issues } from "@paperclipai/db";
 import type { IssueComment, IssueQueuedCommentQueue } from "@paperclipai/shared";
 import {
   buildQueuedCommentQueueSnapshot,
@@ -74,9 +74,14 @@ function buildTransaction(tx: Db, companyId: string, deps: QueuedCommentQueuePos
     },
 
     async updateQueueRunCommentIds({ queueRunId, contextSnapshot, ids, updatedAt }) {
+      const mergedSnapshot = withQueuedCommentIdsInRunContext(contextSnapshot, ids);
       const row = await tx
         .update(heartbeatRuns)
-        .set({ contextSnapshot: withQueuedCommentIdsInRunContext(contextSnapshot, ids), updatedAt })
+        .set({
+          contextSnapshot: mergedSnapshot,
+          ...contextLinkageFromSnapshot(mergedSnapshot),
+          updatedAt,
+        })
         .where(and(eq(heartbeatRuns.id, queueRunId), eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.status, "queued")))
         .returning()
         .then((rows) => rows[0] ?? null);

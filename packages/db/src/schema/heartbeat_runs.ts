@@ -107,6 +107,12 @@ export const heartbeatRuns = pgTable(
     // to require "process gone AND transcript static" before destructive actions.
     transcriptStatJson: jsonb("transcript_stat_json").$type<Record<string, unknown>>(),
     contextSnapshot: jsonb("context_snapshot").$type<Record<string, unknown>>(),
+    // NFM-6200: denormalized run-context linkage keys (raw mirrors of
+    // context_snapshot's `issueId`/`taskId` — empty strings preserved, null
+    // only when the key is absent). Maintained by the write path and the
+    // boot backfill so hot reads never detoast the snapshot TOAST payload.
+    contextIssueId: text("context_issue_id"),
+    contextTaskId: text("context_task_id"),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },

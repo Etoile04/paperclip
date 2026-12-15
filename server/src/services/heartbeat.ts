@@ -146,6 +146,7 @@ import {
   agentTaskSessions,
   agentWakeupRequests,
   authRecoveryEpisodes,
+  contextLinkageFromSnapshot,
   activityLog,
   approvals,
   assets,
@@ -15131,6 +15132,7 @@ export function heartbeatService(
           status: "queued",
           wakeupRequestId: wakeupRequest.id,
           contextSnapshot: retryContextSnapshot,
+          ...contextLinkageFromSnapshot(retryContextSnapshot),
           responsibleUserId,
           sessionIdBefore: sessionBefore,
           retryOfRunId: run.id,
@@ -16956,6 +16958,7 @@ export function heartbeatService(
             status: "scheduled_retry",
             wakeupRequestId: wakeupRequest.id,
             contextSnapshot: retryContextSnapshot,
+            ...contextLinkageFromSnapshot(retryContextSnapshot),
             ...(hasConversationContinuationPolicy(run.resultJson)
               ? { resultJson: { conversationContinuation: CONVERSATION_CONTINUATION_POLICY } } : {}),
             responsibleUserId,
@@ -30227,6 +30230,12 @@ export function heartbeatService(
             adoptedCommentIds = await undeliveredLegacyUserCommentIds(tx as unknown as Db,
               agent.companyId, issueId, agentId, adoptedCommentIds);
           }
+          const runContextSnapshot = adoptedComments.length
+            ? withQueuedCommentIdsInRunContext(
+                enrichedContextSnapshot,
+                adoptedCommentIds,
+              )
+            : enrichedContextSnapshot;
           const newRun = await tx
             .insert(heartbeatRuns)
             .values({
@@ -30241,12 +30250,8 @@ export function heartbeatService(
               retryOfRunId: failedChatRetry
                 ? durableRequest!.failedRunRetry!.failedRunId
                 : opts.failedRunId ?? automaticParentRunId,
-              contextSnapshot: adoptedComments.length
-                ? withQueuedCommentIdsInRunContext(
-                    enrichedContextSnapshot,
-                    adoptedCommentIds,
-                  )
-                : enrichedContextSnapshot,
+              contextSnapshot: runContextSnapshot,
+              ...contextLinkageFromSnapshot(runContextSnapshot),
               sessionIdBefore: explicitContinuation ? null : sessionBefore,
               continuationAttempt,
               ...(reconciledSourceRunId
@@ -30410,6 +30415,11 @@ export function heartbeatService(
         .update(heartbeatRuns)
         .set({
           contextSnapshot: mergedContextSnapshot,
+          // deriveTaskKey is a fallback chain (taskKey ?? taskId ?? issueId),
+          // so an equal derived scope does not imply an equal issueId/taskId
+          // pair — the merge can flip the linkage keys, so keep the column
+          // mirrors on the merged snapshot like every other snapshot update.
+          ...contextLinkageFromSnapshot(mergedContextSnapshot),
           updatedAt: new Date(),
         })
         .where(eq(heartbeatRuns.id, coalescedTargetRun.id))
@@ -30511,6 +30521,7 @@ export function heartbeatService(
           responsibleUserId: await resolveQueuedResponsibleUserId(),
           wakeupRequestId: wakeupRequest.id,
           contextSnapshot: enrichedContextSnapshot,
+          ...contextLinkageFromSnapshot(enrichedContextSnapshot),
           sessionIdBefore: sessionBefore,
           continuationAttempt,
         })
