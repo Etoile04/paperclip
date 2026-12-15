@@ -5,6 +5,7 @@ import type {
   IssueCommentPresentation,
   SourceTrustMetadata,
 } from "@paperclipai/shared";
+import { sql } from "drizzle-orm";
 import { pgTable, uuid, text, timestamp, index, jsonb, unique, integer } from "drizzle-orm/pg-core";
 import { companies } from "./companies.js";
 import { issues } from "./issues.js";
@@ -61,5 +62,10 @@ export const issueComments = pgTable(
       table.createdAt,
     ),
     bodySearchIdx: index("issue_comments_body_search_idx").using("gin", table.body.op("gin_trgm_ops")),
+    // NFM-6204: adopted upstream-verbatim by migration 0316; declared for
+    // snapshot/schema symmetry (CTO standing rule on snapshot restores).
+    companyAgentAuthorIdx: index("issue_comments_company_agent_author_idx")
+      .on(table.companyId, table.authorAgentId, table.issueId)
+      .where(sql`${table.authorAgentId} IS NOT NULL`),
   }),
 );

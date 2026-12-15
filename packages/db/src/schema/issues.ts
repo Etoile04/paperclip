@@ -140,6 +140,18 @@ export const issues = pgTable(
     titleSearchIdx: index("issues_title_search_idx").using("gin", table.title.op("gin_trgm_ops")),
     identifierSearchIdx: index("issues_identifier_search_idx").using("gin", table.identifier.op("gin_trgm_ops")),
     descriptionSearchIdx: index("issues_description_search_idx").using("gin", table.description.op("gin_trgm_ops")),
+    // NFM-6204: the three issues indexes adopted upstream-verbatim by
+    // migration 0316 were never declared in schema; snapshot/schema symmetry
+    // (CTO standing rule on snapshot restores) requires them here.
+    companyAgentCreatorIdx: index("issues_company_agent_creator_idx")
+      .on(table.companyId, table.createdByAgentId, table.id)
+      .where(sql`${table.createdByAgentId} IS NOT NULL`),
+    companyCheckoutRunIdx: index("issues_company_checkout_run_idx")
+      .on(table.companyId, table.checkoutRunId)
+      .where(sql`${table.checkoutRunId} IS NOT NULL`),
+    companyExecutionRunIdx: index("issues_company_execution_run_idx")
+      .on(table.companyId, table.executionRunId)
+      .where(sql`${table.executionRunId} IS NOT NULL`),
     openRoutineExecutionIdx: uniqueIndex("issues_open_routine_execution_uq")
       .on(table.companyId, table.originKind, table.originId, table.originFingerprint)
       .where(

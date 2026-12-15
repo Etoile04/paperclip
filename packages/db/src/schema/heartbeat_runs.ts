@@ -186,5 +186,25 @@ export const heartbeatRuns = pgTable(
       sql`(${table.contextSnapshot} ->> 'taskKey')`,
       table.createdAt.desc(),
     ),
+    // NFM-6204: the four heartbeat_runs indexes adopted upstream-verbatim by
+    // migration 0316 were never declared in schema. Snapshot/schema symmetry
+    // (CTO standing rule on snapshot restores) requires the declaration to
+    // mirror the migration's exact expression text, ordering, and predicates.
+    companyContextIssueCreatedIdx: index("heartbeat_runs_company_context_issue_created_idx").on(
+      table.companyId,
+      sql`coalesce(${table.contextSnapshot}->>'issueId', ${table.contextSnapshot}->>'taskId')`,
+      table.createdAt.desc().nullsFirst(),
+      table.id.desc().nullsFirst(),
+    ),
+    companyFinishedIdx: index("heartbeat_runs_company_finished_idx")
+      .on(table.companyId, table.finishedAt.desc().nullsLast())
+      .where(sql`${table.finishedAt} is not null`),
+    companyNativeSessionIdx: index("heartbeat_runs_company_native_session_idx")
+      .on(table.companyId, table.nativeSessionId)
+      .where(sql`${table.nativeSessionId} is not null`),
+    companyWakeCommentIdx: index("heartbeat_runs_company_wake_comment_idx").on(
+      table.companyId,
+      sql`(${table.contextSnapshot}->>'wakeCommentId')`,
+    ),
   }),
 );
