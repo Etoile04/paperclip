@@ -7,6 +7,8 @@ export const companies = pgTable(
     id: uuid("id").primaryKey().defaultRandom(),
     name: text("name").notNull(),
     description: text("description"),
+    attachmentMaxBytes: integer("attachment_max_bytes").notNull().default(10485760),
+    brandColor: text("brand_color"),
     status: text("status").notNull().default("active"),
     pauseReason: text("pause_reason"),
     pausedAt: timestamp("paused_at", { withTimezone: true }),
