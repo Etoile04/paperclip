@@ -1,5 +1,5 @@
 import { executionProjectionsForRuns } from "./execution-projection.js";
-import { and, asc, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   activityLog,
@@ -35,6 +35,22 @@ const MAX_ACTIVITY_LIMIT = 500;
 export function normalizeActivityLimit(limit: number | undefined) {
   if (!Number.isFinite(limit)) return DEFAULT_ACTIVITY_LIMIT;
   return Math.max(1, Math.min(MAX_ACTIVITY_LIMIT, Math.floor(limit ?? DEFAULT_ACTIVITY_LIMIT)));
+}
+
+// NFM-6200: union-of-branches merge for runsForIssue — dedupe runs linked to
+// the issue by BOTH the snapshot linkage and the activity_log linkage, then
+// restore the historical created_at DESC order.
+function mergeRunsForIssue<Run extends { runId: string; createdAt: Date }>(
+  snapshotLinkedRuns: Run[],
+  activityLinkedRuns: Run[],
+): Run[] {
+  const byRunId = new Map<string, Run>();
+  for (const run of [...snapshotLinkedRuns, ...activityLinkedRuns]) {
+    if (!byRunId.has(run.runId)) byRunId.set(run.runId, run);
+  }
+  return [...byRunId.values()].sort(
+    (a, b) => b.createdAt.getTime() - a.createdAt.getTime(),
+  );
 }
 
 export function activityService(db: Db) {
@@ -390,64 +406,81 @@ export function activityService(db: Db) {
 
     runsForIssue: async (companyId: string, issueId: string) => {
       scheduleRunLivenessBackfill(companyId, issueId);
-      const runs = await db
-        .select({
-          runId: heartbeatRuns.id,
-          runtimeMode: heartbeatRuns.runtimeMode,
-          status: heartbeatRuns.status,
-          agentId: heartbeatRuns.agentId,
-          adapterType: agents.adapterType,
-          startedAt: heartbeatRuns.startedAt,
-          finishedAt: heartbeatRuns.finishedAt,
-          createdAt: heartbeatRuns.createdAt,
-          invocationSource: heartbeatRuns.invocationSource,
-          responsibleUserId: heartbeatRuns.responsibleUserId,
-          errorCode: heartbeatRuns.errorCode,
-          error: sql<string | null>`case when ${heartbeatRuns.status} = 'failed'
-            and ${heartbeatRuns.errorCode} = 'native_provider_model_rejected'
-            then left(${heartbeatRuns.error}, 2000) else null end`,
-          usageJson: summarizedUsageJson,
-          resultJson: summarizedResultJson,
-          logBytes: heartbeatRuns.logBytes,
-          retryOfRunId: heartbeatRuns.retryOfRunId,
-          scheduledRetryAt: heartbeatRuns.scheduledRetryAt,
-          scheduledRetryAttempt: heartbeatRuns.scheduledRetryAttempt,
-          scheduledRetryReason: heartbeatRuns.scheduledRetryReason,
-          livenessState: heartbeatRuns.livenessState,
-          livenessReason: heartbeatRuns.livenessReason,
-          continuationAttempt: heartbeatRuns.continuationAttempt,
-          lastUsefulActionAt: heartbeatRuns.lastUsefulActionAt,
-          nextAction: heartbeatRuns.nextAction,
-          wakeCommentIds: sql<string[] | null>`${heartbeatRuns.contextSnapshot} -> 'wakeCommentIds'`,
-          wakeCommentId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'wakeCommentId'`,
-          contextCommentId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'commentId'`,
-          contextIssueId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'issueId'`,
-        })
-        .from(heartbeatRuns)
-        .innerJoin(
-          agents,
-          and(
-            eq(agents.id, heartbeatRuns.agentId),
-            eq(agents.companyId, heartbeatRuns.companyId),
-          ),
-        )
-        .where(
-          and(
+      // NFM-6200: the historical single query filtered on
+      // `context_snapshot ->> 'issueId' = $issue OR EXISTS(activity_log ...)`.
+      // The OR defeated every heartbeat_runs index, so the planner walked the
+      // run table evaluating a detoasting jsonb extract per candidate row —
+      // seconds-class latency that scaled with total company runs, not with
+      // the issue's own history. Split into two index-served branches (the
+      // denormalized context_issue_id column; the activity_log linkage driven
+      // as an id set) and merge — the OR's union semantics, minus the
+      // detoast-per-candidate cost.
+      const runSelection = {
+        runId: heartbeatRuns.id,
+        runtimeMode: heartbeatRuns.runtimeMode,
+        status: heartbeatRuns.status,
+        agentId: heartbeatRuns.agentId,
+        adapterType: agents.adapterType,
+        startedAt: heartbeatRuns.startedAt,
+        finishedAt: heartbeatRuns.finishedAt,
+        createdAt: heartbeatRuns.createdAt,
+        invocationSource: heartbeatRuns.invocationSource,
+        responsibleUserId: heartbeatRuns.responsibleUserId,
+        errorCode: heartbeatRuns.errorCode,
+        error: sql<string | null>`case when ${heartbeatRuns.status} = 'failed'
+          and ${heartbeatRuns.errorCode} = 'native_provider_model_rejected'
+          then left(${heartbeatRuns.error}, 2000) else null end`,
+        usageJson: summarizedUsageJson,
+        resultJson: summarizedResultJson,
+        logBytes: heartbeatRuns.logBytes,
+        retryOfRunId: heartbeatRuns.retryOfRunId,
+        scheduledRetryAt: heartbeatRuns.scheduledRetryAt,
+        scheduledRetryAttempt: heartbeatRuns.scheduledRetryAttempt,
+        scheduledRetryReason: heartbeatRuns.scheduledRetryReason,
+        livenessState: heartbeatRuns.livenessState,
+        livenessReason: heartbeatRuns.livenessReason,
+        continuationAttempt: heartbeatRuns.continuationAttempt,
+        lastUsefulActionAt: heartbeatRuns.lastUsefulActionAt,
+        nextAction: heartbeatRuns.nextAction,
+        wakeCommentIds: sql<string[] | null>`${heartbeatRuns.contextSnapshot} -> 'wakeCommentIds'`,
+        wakeCommentId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'wakeCommentId'`,
+        contextCommentId: sql<string | null>`${heartbeatRuns.contextSnapshot} ->> 'commentId'`,
+        contextIssueId: heartbeatRuns.contextIssueId,
+      };
+      const agentsJoin = and(
+        eq(agents.id, heartbeatRuns.agentId),
+        eq(agents.companyId, heartbeatRuns.companyId),
+      );
+      const [snapshotLinkedRuns, activityLinkedRuns] = await Promise.all([
+        db
+          .select(runSelection)
+          .from(heartbeatRuns)
+          .innerJoin(agents, agentsJoin)
+          .where(and(
             eq(heartbeatRuns.companyId, companyId),
-            or(
-              sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
-              sql`exists (
-                select 1
-                from ${activityLog}
-                where ${activityLog.companyId} = ${companyId}
-                  and ${activityLog.entityType} = 'issue'
-                  and ${activityLog.entityId} = ${issueId}
-                  and ${activityLog.runId} = ${heartbeatRuns.id}
-              )`,
+            eq(heartbeatRuns.contextIssueId, issueId),
+          )),
+        db
+          .select(runSelection)
+          .from(heartbeatRuns)
+          .innerJoin(agents, agentsJoin)
+          .where(and(
+            eq(heartbeatRuns.companyId, companyId),
+            inArray(
+              heartbeatRuns.id,
+              db
+                .select({ linkedRunId: activityLog.runId })
+                .from(activityLog)
+                .where(and(
+                  eq(activityLog.companyId, companyId),
+                  eq(activityLog.entityType, "issue"),
+                  eq(activityLog.entityId, issueId),
+                  isNotNull(activityLog.runId),
+                )),
             ),
-          ),
-        )
-        .orderBy(desc(heartbeatRuns.createdAt));
+          )),
+      ]);
+      const runs = mergeRunsForIssue(snapshotLinkedRuns, activityLinkedRuns);
 
       if (runs.length === 0) return runs;
       const runIds = runs.map((run) => run.runId);

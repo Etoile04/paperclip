@@ -58,6 +58,7 @@ import {
   heartbeatRunEvents,
   heartbeatRunWatchdogDecisions,
   heartbeatRuns,
+  contextLinkageFromSnapshot,
   issueAttachments,
   issueComments,
   issueApprovals,
@@ -4275,6 +4276,10 @@ export function recoveryService(
             },
             "normal_model",
           ),
+          // `withRecoveryContext` pins issueId/taskId to the recovered issue; mirror them
+          // into the denormalized linkage columns without a second snapshot read.
+          contextIssueId: input.issue.id,
+          contextTaskId: input.issue.id,
           updatedAt: now,
         })
         .returning()
@@ -4832,6 +4837,7 @@ export function recoveryService(
                 scheduledRetryReason: ISSUE_DISPOSITION_REPAIR_RETRY_REASON,
                 responsibleUserId: sourceRun?.responsibleUserId ?? null,
                 contextSnapshot: context,
+                ...contextLinkageFromSnapshot(context),
                 updatedAt: now,
               })
               .returning()

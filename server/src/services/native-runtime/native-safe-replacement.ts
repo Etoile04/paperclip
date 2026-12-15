@@ -5,6 +5,7 @@ import { stat } from "node:fs/promises";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import {
   agentWakeupRequests,
+  contextLinkageFromSnapshot,
   environmentLeases,
   heartbeatRunEvents,
   heartbeatRuns,
@@ -413,6 +414,7 @@ export async function reconcileSafeNativeReplacements(
           wakeupRequestId: wake!.id,
           responsibleUserId: run.responsibleUserId,
           contextSnapshot: context,
+          ...contextLinkageFromSnapshot(context),
           retryOfRunId: run.id,
           scheduledRetryAt: dueAt,
           scheduledRetryAttempt: current.attempt,

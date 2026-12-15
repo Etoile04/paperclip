@@ -28,12 +28,11 @@ export function listAttentionExhaustedRuns(db: Db, companyId: string) {
       status: heartbeatRuns.status,
       error: heartbeatRuns.error,
       errorCode: heartbeatRuns.errorCode,
-      // Preserve JSON types and issueId/taskId fallback semantics without
-      // transferring prompts, transcripts, or the rest of the run context.
-      contextSnapshot: sql<Record<string, unknown>>`jsonb_build_object(
-        'issueId', ${heartbeatRuns.contextSnapshot} -> 'issueId',
-        'taskId', ${heartbeatRuns.contextSnapshot} -> 'taskId'
-      )`,
+      // NFM-6200: read the denormalized linkage columns — extracting from
+      // context_snapshot detoasts the whole TOASTed snapshot per row, and
+      // this list spans every exhausted run in company history.
+      contextIssueId: heartbeatRuns.contextIssueId,
+      contextTaskId: heartbeatRuns.contextTaskId,
       createdAt: heartbeatRuns.createdAt,
       updatedAt: heartbeatRuns.updatedAt,
       finishedAt: heartbeatRuns.finishedAt,
