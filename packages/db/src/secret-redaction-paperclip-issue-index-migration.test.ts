@@ -33,11 +33,39 @@ d("secret redaction paperclipIssue expression index migration", () => {
     // snapshot for the company (NFM-6195: 60k runs / ~3.3 GB TOAST = a fixed
     // ~12 s paid by every comments-touching route, size-independent). With both
     // expression indexes present the planner BitmapOrs at real row counts.
+    //
+    // "Real row counts" is load-bearing. On an empty table every company-leading
+    // btree ties in cost, and the planner settles for a plain company_id scan
+    // with the whole OR demoted to a filter — 0316's upstream index-parity batch
+    // widened that tie group and flipped the choice away from the expression
+    // indexes (NFM-6205). That filtered scan visits every run of the company, so
+    // it is exactly the detoast-class plan this migration exists to prevent.
+    // Seed a skewed workload and ANALYZE so the BitmapOr of the two branch
+    // indexes is the strictly cheaper plan, then require both names: each OR
+    // branch must stay indexable, or the lookup degenerates again at scale.
+    await sql`INSERT INTO companies (id, name, issue_prefix) VALUES ('00000000-0000-0000-0000-000000000001', 'Secret redaction planner', 'SRP')`;
+    await sql`INSERT INTO agents (id, company_id, name, role, adapter_type) VALUES ('00000000-0000-0000-0000-000000000042', '00000000-0000-0000-0000-000000000001', 'Redaction planner', 'engineer', 'codex_local')`;
+    await sql`INSERT INTO heartbeat_runs (company_id, agent_id, status, context_snapshot)
+      SELECT '00000000-0000-0000-0000-000000000001', '00000000-0000-0000-0000-000000000042', 'succeeded',
+        jsonb_build_object('issueId', 'noise-' || g, 'paperclipIssue', jsonb_build_object('id', 'noise-' || g))
+      FROM generate_series(1, 994) AS g`;
+    await sql`INSERT INTO heartbeat_runs (company_id, agent_id, status, context_snapshot) VALUES
+      ('00000000-0000-0000-0000-000000000001', '00000000-0000-0000-0000-000000000042', 'succeeded', jsonb_build_object('issueId', 'x')),
+      ('00000000-0000-0000-0000-000000000001', '00000000-0000-0000-0000-000000000042', 'succeeded', jsonb_build_object('issueId', 'x')),
+      ('00000000-0000-0000-0000-000000000001', '00000000-0000-0000-0000-000000000042', 'succeeded', jsonb_build_object('issueId', 'x')),
+      ('00000000-0000-0000-0000-000000000001', '00000000-0000-0000-0000-000000000042', 'succeeded', jsonb_build_object('paperclipIssue', jsonb_build_object('id', 'x'))),
+      ('00000000-0000-0000-0000-000000000001', '00000000-0000-0000-0000-000000000042', 'succeeded', jsonb_build_object('paperclipIssue', jsonb_build_object('id', 'x'))),
+      ('00000000-0000-0000-0000-000000000001', '00000000-0000-0000-0000-000000000042', 'succeeded', jsonb_build_object('paperclipIssue', jsonb_build_object('id', 'x')))`;
+    await sql.unsafe("ANALYZE heartbeat_runs");
+
     await sql.unsafe("SET enable_seqscan = off");
     const plan = await sql.unsafe(
       "EXPLAIN SELECT jsonb_build_object('paperclipSecretRedactions', context_snapshot -> 'paperclipSecretRedactions') FROM heartbeat_runs WHERE company_id = '00000000-0000-0000-0000-000000000001' AND (context_snapshot ->> 'issueId' = 'x' OR context_snapshot -> 'paperclipIssue' ->> 'id' = 'x')",
     );
     const planText = plan.map((r) => Object.values(r)[0]).join("\n");
+    // Branch one (issueId) is served by the 0209 sibling expression index;
+    // branch two (paperclipIssue.id) by the 0314 migration under test.
+    expect(planText).toContain("heartbeat_runs_company_ctx_issue_created_idx");
     expect(planText).toContain("heartbeat_runs_company_ctx_paperclip_issue_created_idx");
 
     // Idempotency: re-running the migration statements against an already
