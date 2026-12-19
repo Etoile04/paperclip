@@ -2213,6 +2213,13 @@
       "when": 1797329472153,
       "tag": "0317_heartbeat_runs_context_linkage_columns",
       "breakpoints": true
+    },
+    {
+      "idx": 318,
+      "version": "7",
+      "when": 1797683144314,
+      "tag": "0318_restore_company_brand_color_and_attachment_max_bytes",
+      "breakpoints": true
     }
   ]
 }

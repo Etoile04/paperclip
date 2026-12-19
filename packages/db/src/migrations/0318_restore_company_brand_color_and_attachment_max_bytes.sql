@@ -1,0 +1,21 @@
+-- Restore the two per-company columns the drizzle schema still declares but
+-- this deployment's database lost outside the migration chain (NFM-6226).
+--
+-- Migration history is authoritative for these columns:
+--   0229_drop_company_brand_color_and_attachment_max_bytes dropped them
+--   (both had lost their last reader), and
+--   0307_codify_20260908_emergency_schema_patches deliberately re-added them
+--   ("prod-branch drizzle schema references them"), which matches the schema
+--   declarations restored by NFM-6201 r2 and the 0314-0317 snapshots.
+-- The live instance database lost the columns again out-of-band (removal
+-- bracket: after the 0307 apply, before the first failure at
+-- 2026-12-19T02:53:52Z), so every model-generated INSERT into "companies"
+-- named columns that did not exist and failed with SQLSTATE 42703
+-- (undefined_column) — surfaced chronically by the issue-list freshness
+-- canary's sentinel bootstrap (240/h since the 1012 cutover).
+--
+-- IF NOT EXISTS keeps this migration a no-op against chain-fresh databases
+-- (0307 already created the columns there) and against databases where the
+-- columns are present — only the stripped state gets repaired.
+ALTER TABLE "companies" ADD COLUMN IF NOT EXISTS "attachment_max_bytes" integer NOT NULL DEFAULT 10485760;--> statement-breakpoint
+ALTER TABLE "companies" ADD COLUMN IF NOT EXISTS "brand_color" text;

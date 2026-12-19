@@ -10,6 +10,9 @@ import {
   getIssueListFreshnessMetrics,
 } from "../metrics/issue-list-freshness.js";
 import {
+  ISSUE_LIST_FRESHNESS_BOOTSTRAP_BACKOFF_BASE_MS,
+  ISSUE_LIST_FRESHNESS_BOOTSTRAP_BACKOFF_MAX_MS,
+  ISSUE_LIST_FRESHNESS_BOOTSTRAP_DEGRADED_WARN_INTERVAL_MS,
   ISSUE_LIST_FRESHNESS_CANARY_ASSIGNEE_A_ID,
   ISSUE_LIST_FRESHNESS_CANARY_ASSIGNEE_B_ID,
   ISSUE_LIST_FRESHNESS_CANARY_COMPANY_ID,
@@ -398,6 +401,253 @@ describe("issue list freshness canary core", () => {
     expect(rendered).toContain("paperclip_issue_list_freshness_tick_total");
     expect(rendered).toContain(
       "paperclip_issue_list_freshness_visibility_lag_breaches_total 1",
+    );
+  });
+});
+
+// NFM-6226: a persistently-failing sentinel bootstrap used to retry on every
+// 15s tick and emit one application error per tick (240/h of
+// DrizzleQueryError noise, sentinel never latched). The bootstrap policy
+// class-separates that failure mode: dedicated counter, bounded exponential
+// backoff between attempts, and a periodic degraded WARN instead of per-tick
+// errors — while the success latch stays idempotent.
+describe("issue list freshness canary bootstrap policy", () => {
+  // Mirrors the live drift signature so the WARN payload assertions exercise
+  // the real error shape from NFM-6226 (SQLSTATE 42703 under the wrapper).
+  const DRIFT_ERROR = new Error(
+    'column "attachment_max_bytes" of relation "companies" does not exist',
+  );
+
+  function makeLogger() {
+    const calls: { level: string; payload: unknown; message: string }[] = [];
+    return {
+      calls,
+      warn: (payload: unknown, message: string) =>
+        calls.push({ level: "warn", payload, message }),
+      info: (payload: unknown, message: string) =>
+        calls.push({ level: "info", payload, message }),
+      error: (payload: unknown, message: string) =>
+        calls.push({ level: "error", payload, message }),
+    };
+  }
+
+  function makeHealthyFieldModel() {
+    const state = { currentAssignee: null as string | null };
+    const writeSentinel = async (
+      _title: string,
+      _at: Date,
+      assigneeAgentId: string,
+    ) => {
+      state.currentAssignee = assigneeAgentId;
+    };
+    const readBackByAssignee = async (
+      nonce: string,
+      assigneeAgentId: string,
+    ) =>
+      assigneeAgentId === state.currentAssignee
+        ? {
+            title: `issue-list-freshness-canary nonce=${nonce}`,
+            assigneeAgentId: state.currentAssignee,
+          }
+        : null;
+    return { state, writeSentinel, readBackByAssignee };
+  }
+
+  function makeBootstrap(behavior: (call: number) => Promise<void>) {
+    let calls = 0;
+    return {
+      ensureSentinel: async () => {
+        calls += 1;
+        await behavior(calls);
+      },
+      getCalls: () => calls,
+    };
+  }
+
+  function makeAlwaysFailingBootstrap() {
+    return makeBootstrap(async () => {
+      throw DRIFT_ERROR;
+    });
+  }
+
+  it("latches after one successful bootstrap and makes no further attempts", async () => {
+    const logger = makeLogger();
+    const metrics = createIssueListFreshnessMetrics();
+    const bootstrap = makeBootstrap(async () => {});
+    const fieldModel = makeHealthyFieldModel();
+    let nowMs = 1_000;
+    const core = createIssueListFreshnessCanaryCore({
+      db: {} as any,
+      ensureSentinel: bootstrap.ensureSentinel,
+      logger,
+      metrics,
+      now: () => nowMs,
+      readBack: async () => ({ nonce: "seen" }),
+      readBackByAssignee: fieldModel.readBackByAssignee,
+      writeSentinel: fieldModel.writeSentinel,
+    });
+
+    const first = await core.tick();
+    const second = await core.tick();
+    const third = await core.tick();
+
+    expect(first.outcome).toBe("fresh");
+    expect(second.outcome).toBe("fresh");
+    expect(third.outcome).toBe("fresh");
+    expect(bootstrap.getCalls()).toBe(1);
+    expect(logger.calls.filter((c) => c.level === "error")).toHaveLength(0);
+  });
+
+  it("retries a failing bootstrap on a bounded exponential schedule and skips ticks between attempts", async () => {
+    const logger = makeLogger();
+    const metrics = createIssueListFreshnessMetrics();
+    const bootstrap = makeAlwaysFailingBootstrap();
+    let nowMs = 1_000;
+    const core = createIssueListFreshnessCanaryCore({
+      db: {} as any,
+      ensureSentinel: bootstrap.ensureSentinel,
+      logger,
+      metrics,
+      now: () => nowMs,
+      readBack: async () => null,
+      writeSentinel: async () => {},
+    });
+
+    const delays: number[] = [];
+    for (let attempt = 1; attempt <= 8; attempt += 1) {
+      const result = await core.tick();
+      expect(result.outcome).toBe("bootstrap_pending");
+      expect(bootstrap.getCalls()).toBe(attempt);
+
+      const expectedDelay = Math.min(
+        ISSUE_LIST_FRESHNESS_BOOTSTRAP_BACKOFF_BASE_MS * 2 ** (attempt - 1),
+        ISSUE_LIST_FRESHNESS_BOOTSTRAP_BACKOFF_MAX_MS,
+      );
+      delays.push(expectedDelay);
+
+      // Any tick strictly before the next due moment must be a quiet skip.
+      nowMs += expectedDelay - 1_000;
+      const skipped = await core.tick();
+      expect(skipped.outcome).toBe("bootstrap_pending");
+      expect(bootstrap.getCalls()).toBe(attempt);
+
+      nowMs += 1_000; // land exactly on the next due moment
+    }
+
+    // 15s → 30s → 60s → 120s → 240s → 480s → capped at 600s.
+    expect(delays).toEqual([
+      15_000, 30_000, 60_000, 120_000, 240_000, 480_000, 600_000, 600_000,
+    ]);
+    expect(
+      delays.every((d) => d <= ISSUE_LIST_FRESHNESS_BOOTSTRAP_BACKOFF_MAX_MS),
+    ).toBe(true);
+    expect((await metrics.snapshot()).bootstrapFailures).toBe(8);
+    // Observation-tick series stay untouched while the canary is degraded.
+    expect((await metrics.snapshot()).ticksFresh).toBe(0);
+    expect((await metrics.snapshot()).ticksLagging).toBe(0);
+  });
+
+  it("emits one degraded WARN at first failure, then at most one per warn interval, and never an error", async () => {
+    const logger = makeLogger();
+    const metrics = createIssueListFreshnessMetrics();
+    const bootstrap = makeAlwaysFailingBootstrap();
+    let nowMs = 1_000;
+    const core = createIssueListFreshnessCanaryCore({
+      db: {} as any,
+      ensureSentinel: bootstrap.ensureSentinel,
+      logger,
+      metrics,
+      now: () => nowMs,
+      readBack: async () => null,
+      writeSentinel: async () => {},
+    });
+
+    // Attempt 1 at t=1s → WARN #1. Attempts 2..6 land inside the 10-min warn
+    // interval (t=16s, 46s, 106s, 226s, 466s) → no new WARN.
+    const dueTimes = [1_000, 16_000, 46_000, 106_000, 226_000, 466_000];
+    for (const due of dueTimes) {
+      nowMs = due;
+      await core.tick();
+    }
+    // Attempt 7 at t=946s is the first failed attempt past the interval.
+    nowMs = 946_000;
+    await core.tick();
+
+    const warns = logger.calls.filter((c) => c.level === "warn");
+    expect(warns).toHaveLength(2);
+    expect(warns.every((c) => c.message.includes("bootstrap failing"))).toBe(
+      true,
+    );
+    expect((warns[0].payload as any).event).toBe(
+      "issue_list_freshness_bootstrap_degraded",
+    );
+    expect((warns[0].payload as any).failures).toBe(1);
+    expect((warns[1].payload as any).failures).toBe(7);
+    // The degraded WARN carries the underlying PG error, but the failure is
+    // never re-classified as an application error.
+    expect(
+      String((warns[0].payload as any).err?.message ?? warns[0].payload),
+    ).toContain("attachment_max_bytes");
+    expect(logger.calls.filter((c) => c.level === "error")).toHaveLength(0);
+    expect((await metrics.snapshot()).bootstrapFailures).toBe(7);
+  });
+
+  it("recovers after failures: logs recovery, resumes fresh ticks, and stops retrying", async () => {
+    const logger = makeLogger();
+    const metrics = createIssueListFreshnessMetrics();
+    const bootstrap = makeBootstrap(async (call) => {
+      if (call <= 2) throw DRIFT_ERROR;
+    });
+    const fieldModel = makeHealthyFieldModel();
+    let nowMs = 1_000;
+    const core = createIssueListFreshnessCanaryCore({
+      db: {} as any,
+      ensureSentinel: bootstrap.ensureSentinel,
+      logger,
+      metrics,
+      now: () => nowMs,
+      readBack: async () => ({ nonce: "seen" }),
+      readBackByAssignee: fieldModel.readBackByAssignee,
+      writeSentinel: fieldModel.writeSentinel,
+    });
+
+    expect((await core.tick()).outcome).toBe("bootstrap_pending");
+    nowMs = 16_000;
+    expect((await core.tick()).outcome).toBe("bootstrap_pending");
+
+    nowMs = 46_000; // attempt 3 succeeds → latch + observation legs run
+    const recovered = await core.tick();
+    expect(recovered.outcome).toBe("fresh");
+    const infos = logger.calls.filter((c) => c.level === "info");
+    expect(infos.some((c) => c.message.includes("bootstrap recovered"))).toBe(
+      true,
+    );
+    expect((await metrics.snapshot()).bootstrapFailures).toBe(2);
+
+    const next = await core.tick();
+    expect(next.outcome).toBe("fresh");
+    expect(bootstrap.getCalls()).toBe(3);
+  });
+
+  it("exposes the dedicated bootstrap failure counter through the prometheus render surface", async () => {
+    const logger = makeLogger();
+    const metrics = createIssueListFreshnessMetrics();
+    const bootstrap = makeAlwaysFailingBootstrap();
+    let nowMs = 1_000;
+    const core = createIssueListFreshnessCanaryCore({
+      db: {} as any,
+      ensureSentinel: bootstrap.ensureSentinel,
+      logger,
+      metrics,
+      now: () => nowMs,
+      readBack: async () => null,
+      writeSentinel: async () => {},
+    });
+
+    await core.tick();
+    const rendered = await metrics.render();
+    expect(rendered).toContain(
+      "paperclip_issue_list_freshness_bootstrap_failures_total 1",
     );
   });
 });

@@ -39,6 +39,13 @@
  * so they can never appear in a real company's list, search, or patrol reads
  * (every list query is scoped by `company_id`) — the canary writes no
  * user-visible data.
+ *
+ * The sentinel bootstrap (scratch company + assignee agents + sentinel row)
+ * runs under a failure policy (NFM-6226): a persistently-failing bootstrap
+ * retries on a bounded exponential backoff (one tick interval → 10 min cap),
+ * increments `paperclip_issue_list_freshness_bootstrap_failures_total`, and
+ * emits a degraded WARN at most once per 10 minutes — never one application
+ * error per tick. A successful bootstrap latches for the process lifetime.
  */
 import { noteIssueListMutation } from "../lib/issue-list-freshness.js";
 
@@ -55,6 +62,17 @@ export const ISSUE_LIST_FRESHNESS_LAG_THRESHOLD_MS = 10_000;
 export const ISSUE_LIST_FRESHNESS_CANARY_INTERVAL_MS_DEFAULT = 15_000;
 /** Charter bound: the canary tick must stay at or under 30s. */
 export const ISSUE_LIST_FRESHNESS_CANARY_INTERVAL_MS_MAX = 30_000;
+/**
+ * Bootstrap retry policy (NFM-6226): a persistently-failing sentinel
+ * bootstrap must not retry (or log) on every tick. Failed attempts back off
+ * exponentially from one tick interval up to the cap, and a degraded WARN is
+ * emitted at most once per warn interval instead of one application error per
+ * tick. The tick timer itself stays on the charter cadence; the backoff only
+ * gates bootstrap attempts.
+ */
+export const ISSUE_LIST_FRESHNESS_BOOTSTRAP_BACKOFF_BASE_MS = 15_000;
+export const ISSUE_LIST_FRESHNESS_BOOTSTRAP_BACKOFF_MAX_MS = 600_000;
+export const ISSUE_LIST_FRESHNESS_BOOTSTRAP_DEGRADED_WARN_INTERVAL_MS = 600_000;
 export const ISSUE_LIST_FRESHNESS_CANARY_TITLE_PREFIX =
   "issue-list-freshness-canary";
 /**
@@ -90,7 +108,7 @@ export type IssueListFreshnessCanaryLeg =
   | "field_old";
 
 export type IssueListFreshnessCanaryTickResult = {
-  outcome: "fresh" | "lagging";
+  outcome: "fresh" | "lagging" | "bootstrap_pending";
   lagMs: number;
   /** Set on `lagging`: the first observation that failed for this write. */
   leg?: IssueListFreshnessCanaryLeg;
@@ -171,6 +189,13 @@ export function resolveIssueListFreshnessCanaryIntervalMs(
 export type IssueListFreshnessCanary = {
   /** Ensure the scratch company, assignee agents, and sentinel row exist. */
   ensureSentinel(): Promise<void>;
+  /**
+   * Attempt the bootstrap under the failure policy (NFM-6226): no-op while
+   * latched or inside the backoff window; on failure increments the dedicated
+   * counter, schedules the next attempt with bounded exponential backoff, and
+   * emits the periodic degraded WARN class — never an application error.
+   */
+  attemptBootstrap(): Promise<void>;
   /** One canary beat: sentinel write, then read-backs through the list shapes. */
   tick(): Promise<IssueListFreshnessCanaryTickResult>;
 };
@@ -268,6 +293,60 @@ export function createIssueListFreshnessCanaryCore(
         .onConflictDoNothing();
     });
 
+  // Bootstrap retry policy state (NFM-6226). `bootstrapNextAttemptAtMs = 0`
+  // means the next attempt is immediately due.
+  let bootstrapFailures = 0;
+  let bootstrapNextAttemptAtMs = 0;
+  let bootstrapLastWarnAtMs = 0;
+
+  const attemptBootstrapFn = async (attemptAtMs: number): Promise<void> => {
+    if (sentinelEnsured) return;
+    if (attemptAtMs < bootstrapNextAttemptAtMs) return;
+    try {
+      await ensureSentinelFn();
+    } catch (err) {
+      bootstrapFailures += 1;
+      metrics.bootstrapFailure();
+      const backoffMs = Math.min(
+        ISSUE_LIST_FRESHNESS_BOOTSTRAP_BACKOFF_BASE_MS *
+          2 ** (bootstrapFailures - 1),
+        ISSUE_LIST_FRESHNESS_BOOTSTRAP_BACKOFF_MAX_MS,
+      );
+      bootstrapNextAttemptAtMs = attemptAtMs + backoffMs;
+      if (
+        bootstrapFailures === 1 ||
+        attemptAtMs - bootstrapLastWarnAtMs >=
+          ISSUE_LIST_FRESHNESS_BOOTSTRAP_DEGRADED_WARN_INTERVAL_MS
+      ) {
+        bootstrapLastWarnAtMs = attemptAtMs;
+        logger?.warn(
+          {
+            event: "issue_list_freshness_bootstrap_degraded",
+            failures: bootstrapFailures,
+            backoffMs,
+            nextAttemptAtMs: bootstrapNextAttemptAtMs,
+            err,
+          },
+          "issues list freshness canary sentinel bootstrap failing; retrying with backoff",
+        );
+      }
+      return;
+    }
+    sentinelEnsured = true;
+    if (bootstrapFailures > 0) {
+      logger?.info(
+        {
+          event: "issue_list_freshness_bootstrap_recovered",
+          failures: bootstrapFailures,
+        },
+        "issues list freshness canary sentinel bootstrap recovered",
+      );
+    }
+    bootstrapFailures = 0;
+    bootstrapNextAttemptAtMs = 0;
+    bootstrapLastWarnAtMs = 0;
+  };
+
   const evaluateLegs = async (
     anchor: {
       nonce: string;
@@ -318,8 +397,15 @@ export function createIssueListFreshnessCanaryCore(
       sentinelEnsured = true;
     },
 
+    async attemptBootstrap() {
+      await attemptBootstrapFn(now());
+    },
+
     async tick(): Promise<IssueListFreshnessCanaryTickResult> {
-      if (!sentinelEnsured) await this.ensureSentinel();
+      if (!sentinelEnsured) {
+        await attemptBootstrapFn(now());
+        if (!sentinelEnsured) return { outcome: "bootstrap_pending", lagMs: 0 };
+      }
 
       if (!stuckWrite) {
         // Fresh sentinel write (assignee flips each tick), then same-tick
@@ -414,10 +500,10 @@ export function startIssueListFreshnessCanary(
   const core = createIssueListFreshnessCanaryCore(deps);
   const gate = () => !deps.shouldTick || deps.shouldTick();
   if (gate()) {
-    core.ensureSentinel().catch((err) => {
+    core.attemptBootstrap().catch((err) => {
       deps.logger?.error(
         { err },
-        "issues list freshness canary sentinel bootstrap failed",
+        "issues list freshness canary bootstrap attempt crashed",
       );
     });
   }
