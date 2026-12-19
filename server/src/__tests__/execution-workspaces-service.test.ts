@@ -21,6 +21,7 @@ import {
   issues,
   projectWorkspaces,
   projects,
+  workspaceOperations,
   workspaceRuntimeServices,
 } from "@paperclipai/db";
 import {
@@ -536,7 +537,7 @@ describeEmbeddedPostgres("executionWorkspaceService.getCloseReadiness", () => {
       .update(executionWorkspaces)
       .set({ sourceIssueId, ...(overrides.updatedAt ? { updatedAt: overrides.updatedAt } : {}) })
       .where(eq(executionWorkspaces.id, executionWorkspaceId));
-    return { companyId, projectId, executionWorkspaceId, sourceIssueId, worktreePath };
+    return { companyId, projectId, executionWorkspaceId, sourceIssueId, worktreePath, repoRoot, branchName, issuePrefix };
   }
 
   it("archives a terminal workspace delivered by ancestry with no pull request", async () => {
@@ -554,6 +555,93 @@ describeEmbeddedPostgres("executionWorkspaceService.getCloseReadiness", () => {
 
     expect(sweep).toMatchObject({ archived: 1, cleanupFailed: 0 });
     expect(workspace).toMatchObject({ status: "archived", cleanupReason: "issue_terminal" });
+  }, 20_000);
+
+  // NFM-6223 D1: a workspace pinned by ANY live issue via reuse_existing must
+  // not be archived or cleaned, even when its own source issue tree is
+  // terminal. The skip is auditable through a structured workspace operation.
+  it("skips archive and cleanup while a live issue pins the workspace via reuse_existing", async () => {
+    const seeded = await seedAncestryTerminalWorkspace();
+    const pinningIssueId = randomUUID();
+    await db.insert(issues).values({
+      id: pinningIssueId,
+      companyId: seeded.companyId,
+      projectId: seeded.projectId,
+      identifier: `${seeded.issuePrefix}-2`,
+      title: "Live lane reusing the workspace",
+      status: "blocked",
+      priority: "high",
+      executionWorkspaceId: seeded.executionWorkspaceId,
+      executionWorkspacePreference: "reuse_existing",
+    });
+
+    const sweep = await svc.sweepTerminalWorkspaces();
+
+    expect(sweep).toMatchObject({ archived: 0, cleanupFailed: 0, skippedPinnedByBinding: 1 });
+    const [workspace] = await db
+      .select({ status: executionWorkspaces.status, closedAt: executionWorkspaces.closedAt })
+      .from(executionWorkspaces)
+      .where(eq(executionWorkspaces.id, seeded.executionWorkspaceId));
+    expect(workspace).toMatchObject({ status: "active", closedAt: null });
+    await expect(fs.access(seeded.worktreePath)).resolves.toBeUndefined();
+    await expect(readGit(seeded.repoRoot, ["rev-parse", "--verify", `refs/heads/${seeded.branchName}`])).resolves.toBeTruthy();
+
+    const [op] = await db
+      .select()
+      .from(workspaceOperations)
+      .where(eq(workspaceOperations.executionWorkspaceId, seeded.executionWorkspaceId));
+    expect(op).toMatchObject({ phase: "worktree_cleanup", status: "skipped" });
+    expect(op?.metadata).toMatchObject({
+      outcome: "skipped_pinned_by_binding",
+      boundIssueIds: [pinningIssueId],
+    });
+    expect(op?.metadata?.boundIssueIdentifiers).toEqual([`${seeded.issuePrefix}-2`]);
+  }, 20_000);
+
+  it("does not pin on a binding that lacks the reuse_existing preference", async () => {
+    const seeded = await seedAncestryTerminalWorkspace();
+    await db.insert(issues).values({
+      id: randomUUID(),
+      companyId: seeded.companyId,
+      projectId: seeded.projectId,
+      identifier: `${seeded.issuePrefix}-2`,
+      title: "Live issue with a stale workspace pointer",
+      status: "blocked",
+      priority: "high",
+      executionWorkspaceId: seeded.executionWorkspaceId,
+    });
+
+    const sweep = await svc.sweepTerminalWorkspaces();
+
+    expect(sweep).toMatchObject({ archived: 1, cleanupFailed: 0, skippedPinnedByBinding: 0 });
+  }, 20_000);
+
+  it.each([
+    { label: "terminal bound issue", patch: { status: "done", completedAt: new Date() } },
+    { label: "soft-deleted bound issue", patch: { hiddenAt: new Date() } },
+  ] as const)("treats a stale-by-policy pin as the sanctioned cleanup path: %s", async ({ patch }) => {
+    const seeded = await seedAncestryTerminalWorkspace();
+    await db.insert(issues).values({
+      id: randomUUID(),
+      companyId: seeded.companyId,
+      projectId: seeded.projectId,
+      identifier: `${seeded.issuePrefix}-2`,
+      title: "Stale pin",
+      status: "blocked",
+      priority: "high",
+      executionWorkspaceId: seeded.executionWorkspaceId,
+      executionWorkspacePreference: "reuse_existing",
+      ...patch,
+    });
+
+    const sweep = await svc.sweepTerminalWorkspaces();
+
+    expect(sweep).toMatchObject({ archived: 1, cleanupFailed: 0, skippedPinnedByBinding: 0 });
+    const [workspace] = await db
+      .select({ status: executionWorkspaces.status })
+      .from(executionWorkspaces)
+      .where(eq(executionWorkspaces.id, seeded.executionWorkspaceId));
+    expect(workspace?.status).toBe("archived");
   }, 20_000);
 
   it("fails closed before archive when git status inspection is unavailable", async () => {

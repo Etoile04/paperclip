@@ -118,11 +118,17 @@ export function createRunSecretRedactionRegistry(db: Db) {
           .where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
       });
     },
-    redactForRuns: async <T extends { id: string }>(companyId: string, runs: T[]): Promise<T[]> => {
+    redactForRuns: async <T>(
+      companyId: string,
+      runs: T[],
+      // Rows keyed by something other than `id` (e.g. the issue run lens keyed
+      // by `runId`) pass an accessor; callers omit it for `{ id }` rows.
+      getRunId: (run: T) => string = (run) => (run as { id: string }).id,
+    ): Promise<T[]> => {
       if (runs.length === 0) return [];
       const rows = await db.select({ id: heartbeatRuns.id, contextSnapshot: registrySnapshot })
         .from(heartbeatRuns)
-        .where(and(eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.id, runs.map((run) => run.id))));
+        .where(and(eq(heartbeatRuns.companyId, companyId), inArray(heartbeatRuns.id, runs.map(getRunId))));
       // Resolve each encrypted value once per request, but apply only each run's
       // own registry. Do not retain plaintext secrets across requests.
       const resolved = new Map<string, Promise<string>>();
@@ -137,7 +143,7 @@ export function createRunSecretRedactionRegistry(db: Db) {
         }));
         return [row.id, values.sort((a, b) => b.length - a.length)] as const;
       })));
-      return runs.map((run) => redactRegisteredSecretValues(run, valuesByRun.get(run.id) ?? []));
+      return runs.map((run) => redactRegisteredSecretValues(run, valuesByRun.get(getRunId(run)) ?? []));
     },
     redactForRun: async <T>(companyId: string, runId: string, value: T): Promise<T> =>
       redactRegisteredSecretValues(value, await valuesForRun(companyId, runId)),

@@ -20,6 +20,7 @@ import { hasWorkspaceRestoreFailure, safeWorkspaceRestorePath, ISSUE_CONTINUATIO
 import { logger } from "../middleware/logger.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
 import { classifyRunLiveness } from "./run-liveness.js";
+import { createRunSecretRedactionRegistry } from "./run-secret-redaction.js";
 
 export interface ActivityFilters {
   companyId: string;
@@ -54,6 +55,7 @@ function mergeRunsForIssue<Run extends { runId: string; createdAt: Date }>(
 }
 
 export function activityService(db: Db) {
+  const runSecretRedactions = createRunSecretRedactionRegistry(db);
   const scheduledLivenessBackfills = new Set<string>();
   const issueIdAsText = sql<string>`${issues.id}::text`;
   const summarizedUsageJson = sql<Record<string, unknown> | null>`
@@ -427,9 +429,12 @@ export function activityService(db: Db) {
         invocationSource: heartbeatRuns.invocationSource,
         responsibleUserId: heartbeatRuns.responsibleUserId,
         errorCode: heartbeatRuns.errorCode,
-        error: sql<string | null>`case when ${heartbeatRuns.status} = 'failed'
-          and ${heartbeatRuns.errorCode} = 'native_provider_model_rejected'
-          then left(${heartbeatRuns.error}, 2000) else null end`,
+        // NFM-6223: parity with the company heartbeat-runs endpoint — the raw
+        // error message for a failed run regardless of the error code, so
+        // issue-lens triage sees the field that names the cause (e.g. the
+        // workspace-reuse setup failure). Registered-secret redaction is
+        // applied to the response rows below, matching the company endpoint.
+        error: heartbeatRuns.error,
         usageJson: summarizedUsageJson,
         resultJson: summarizedResultJson,
         logBytes: heartbeatRuns.logBytes,
@@ -549,7 +554,7 @@ export function activityService(db: Db) {
         }
       }
 
-      return runs.map((run) => {
+      const enriched = runs.map((run) => {
         const leaseRow = leaseByRunId.get(run.runId);
         const leaseMetadata = leaseRow?.lease.metadata ?? null;
         const workspacePath =
@@ -595,6 +600,10 @@ export function activityService(db: Db) {
           retryExhaustedReason: retryExhaustedReasonByRunId.get(run.runId) ?? null,
         };
       });
+      // NFM-6223: the issue lens now ships the raw run error, so apply the
+      // same registered-secret redaction the company heartbeat-runs endpoint
+      // applies over the whole response row.
+      return await runSecretRedactions.redactForRuns(companyId, enriched, (run) => run.runId);
     },
 
     issuesForRun: async (runId: string) => {

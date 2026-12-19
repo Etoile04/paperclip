@@ -1446,6 +1446,7 @@ async function startServerWithDatabaseTeardown(
           const skipped =
             result.skippedActiveRun
             + result.skippedNonTerminalTree
+            + result.skippedPinnedByBinding
             + result.skippedUndelivered
             + result.skippedRace
             + result.skippedCooldown;

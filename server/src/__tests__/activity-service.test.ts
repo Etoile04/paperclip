@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   activityLog,
   agents,
@@ -18,9 +18,16 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
+import { REDACTED_EVENT_VALUE } from "../redaction.js";
 import { activityService } from "../services/activity.ts";
 import { issueService } from "../services/issues.ts";
 import { documentService } from "../services/documents.ts";
+
+// NFM-6223: the issue run lens applies registered-secret redaction to the
+// response rows. The resolve is stubbed to hand back the registered plaintext
+// so tests can seed registry entries directly in contextSnapshot.
+const resolveVersion = vi.hoisted(() => vi.fn(async ({ material }: { material: { value: string } }) => material.value));
+vi.mock("../secrets/provider-registry.js", () => ({ getSecretProvider: () => ({ resolveVersion }) }));
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
@@ -150,7 +157,10 @@ describeEmbeddedPostgres("activity service", () => {
     expect(result.map((event) => event.action)).toEqual(["test.newest", "test.middle"]);
   });
 
-  it.each([null, "native_provider_model_rejected", "adapter_failed"])("returns compact issue runs with bounded model rejection details: %s", async (errorCode) => {
+  // NFM-6223: the issue lens returns the same `error` text as the company
+  // heartbeat-runs endpoint — the raw message for a failed run regardless of
+  // the error code, not just the bounded model-rejection excerpt.
+  it.each([null, "native_provider_model_rejected", "adapter_failed", "setup_failed"])("returns the full run error for failed issues runs regardless of error code: %s", async (errorCode) => {
     const companyId = randomUUID();
     const agentId = randomUUID();
     const issueId = randomUUID();
@@ -182,7 +192,7 @@ describeEmbeddedPostgres("activity service", () => {
       invocationSource: "assignment",
       status: errorCode ? "failed" : "succeeded",
       errorCode,
-      error: "provider-error".repeat(200),
+      error: errorCode ? "provider-error".repeat(200) : null,
       contextSnapshot: { issueId }, contextIssueId: issueId,
       usageJson: {
         inputTokens: 11,
@@ -217,7 +227,7 @@ describeEmbeddedPostgres("activity service", () => {
       agentId,
       invocationSource: "assignment",
       contextIssueId: issueId,
-      error: errorCode === "native_provider_model_rejected" ? "provider-error".repeat(200).slice(0, 2000) : null,
+      error: errorCode ? "provider-error".repeat(200) : null,
     });
     expect(runs[0]?.usageJson).toEqual({
       inputTokens: 11,
@@ -252,6 +262,99 @@ describeEmbeddedPostgres("activity service", () => {
       nextAction: "Review the completed output.",
     });
     expect(runs[0]).not.toHaveProperty("contextSnapshot");
+  });
+
+  // NFM-6223: exposing the full error text must not widen secret exposure —
+  // registered secrets are redacted from the issue lens rows exactly like the
+  // company heartbeat-runs endpoint redacts them.
+  it("redacts registered secrets in the returned issue run error text", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const issueId = randomUUID();
+    const runId = randomUUID();
+    const secret = "nfm-6223-registered-secret-value";
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Paperclip",
+      issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "CodexCoder",
+      role: "engineer",
+      status: "idle",
+      adapterType: "codex_local",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    });
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId,
+      agentId,
+      invocationSource: "assignment",
+      status: "failed",
+      errorCode: "setup_failed",
+      error: `dispatch failed: requested inherited execution workspace reuse with token ${secret} but the workspace could not be restored`,
+      contextSnapshot: {
+        issueId,
+        paperclipSecretRedactions: [{ fingerprintSha256: "nfm-6223", material: { value: secret } }],
+      },
+      contextIssueId: issueId,
+    });
+
+    const runs = await activityService(db).runsForIssue(companyId, issueId);
+
+    expect(runs).toHaveLength(1);
+    expect(runs[0]?.error).toContain("dispatch failed:");
+    expect(runs[0]?.error).toContain("but the workspace could not be restored");
+    expect(runs[0]?.error).not.toContain(secret);
+    expect(runs[0]?.error).toContain(REDACTED_EVENT_VALUE);
+  });
+
+  it("returns an unredacted issue run error when no secrets are registered", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const issueId = randomUUID();
+    const runId = randomUUID();
+    const errorText = "requested inherited execution workspace reuse but the workspace could not be restored";
+
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Paperclip",
+      issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "CodexCoder",
+      role: "engineer",
+      status: "idle",
+      adapterType: "codex_local",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    });
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId,
+      agentId,
+      invocationSource: "assignment",
+      status: "failed",
+      errorCode: "setup_failed",
+      error: errorText,
+      contextSnapshot: { issueId },
+      contextIssueId: issueId,
+    });
+
+    const runs = await activityService(db).runsForIssue(companyId, issueId);
+
+    expect(runs).toHaveLength(1);
+    expect(runs[0]?.error).toBe(errorText);
   });
 
   it("backfills missing liveness for completed issue runs before returning the ledger", async () => {

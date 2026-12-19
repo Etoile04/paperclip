@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
-import { and, asc, desc, eq, gt, inArray, isNull, lte, ne, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNull, lte, ne, notInArray, or, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   executionWorkspaces,
@@ -70,6 +70,12 @@ type RuntimeServiceReadDb = Pick<Db, "select">;
 type DbTransaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
 const execFileAsync = promisify(execFile);
 const TERMINAL_ISSUE_STATUSES = new Set(["done", "cancelled"]);
+
+// NFM-6223 D1: structured outcome recorded on the workspace operation log when
+// the terminal sweep skips a workspace because a live issue still holds it as
+// an inherited reuse binding.
+const WORKSPACE_PINNED_BY_BINDING_OUTCOME = "skipped_pinned_by_binding";
+const REUSE_EXISTING_WORKSPACE_PREFERENCE = "reuse_existing";
 
 // Return the timestamp when an issue became terminal. A `done` issue uses
 // `completedAt`. A `cancelled` issue uses `cancelledAt`. The reaper cooldown
@@ -1533,6 +1539,63 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
     return active.length > 0;
   }
 
+  // NFM-6223 D1: a workspace is pinned while ANY live issue holds it as an
+  // inherited reuse binding (`execution_workspace_id` +
+  // `execution_workspace_preference = 'reuse_existing'`), regardless of the
+  // issue's status — blocked issues still own their binding and their grid
+  // must resume against the same worktree. Terminal (done/cancelled) and
+  // soft-deleted issues are stale-by-policy and are the only sanctioned
+  // cleanup path.
+  async function findLiveExecutionWorkspaceBindingIssues(workspace: Pick<ExecutionWorkspaceRow, "id" | "companyId">) {
+    return db
+      .select({
+        id: issues.id,
+        identifier: issues.identifier,
+        status: issues.status,
+      })
+      .from(issues)
+      .where(and(
+        eq(issues.companyId, workspace.companyId),
+        eq(issues.executionWorkspaceId, workspace.id),
+        eq(issues.executionWorkspacePreference, REUSE_EXISTING_WORKSPACE_PREFERENCE),
+        notInArray(issues.status, [...TERMINAL_ISSUE_STATUSES]),
+        isNull(issues.hiddenAt),
+      ));
+  }
+
+  // The skip is auditable: record a structured workspace operation so operators
+  // can see why a pinned workspace survived a sweep. A recorder failure must
+  // never fail the sweep itself.
+  async function recordPinnedByBindingSkip(
+    workspace: Pick<ExecutionWorkspaceRow, "id" | "companyId" | "cwd">,
+    liveBindings: Array<{ id: string; identifier: string | null }>,
+  ) {
+    try {
+      const { workspaceOperationService } = await import("./workspace-operations.js");
+      await workspaceOperationService(db).createRecorder({
+        companyId: workspace.companyId,
+        executionWorkspaceId: workspace.id,
+      }).recordOperation({
+        phase: "worktree_cleanup",
+        cwd: workspace.cwd,
+        metadata: {
+          outcome: WORKSPACE_PINNED_BY_BINDING_OUTCOME,
+          boundIssueIds: liveBindings.map((binding) => binding.id),
+          boundIssueIdentifiers: liveBindings.map((binding) => binding.identifier ?? null),
+        },
+        run: async () => ({
+          status: "skipped",
+          system: `Skipped terminal cleanup: workspace pinned by ${liveBindings.length} live reuse_existing binding(s)`,
+        }),
+      });
+    } catch (error) {
+      logger.warn(
+        { err: error, executionWorkspaceId: workspace.id },
+        "failed to record skipped_pinned_by_binding workspace operation",
+      );
+    }
+  }
+
   type FenceableWorkspaceRow = {
     status: string;
     metadata: Record<string, unknown> | null;
@@ -2544,6 +2607,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
           cleanupFailed: 0,
           skippedActiveRun: 0,
           skippedNonTerminalTree: 0,
+          skippedPinnedByBinding: 0,
           skippedUndelivered: 0,
           skippedRace: 0,
           skippedReopened: 0,
@@ -2608,6 +2672,7 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
         cleanupFailed: 0,
         skippedActiveRun: 0,
         skippedNonTerminalTree: 0,
+        skippedPinnedByBinding: 0,
         skippedUndelivered: 0,
         skippedRace: 0,
         skippedReopened: 0,
@@ -2640,6 +2705,19 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
             });
           }
           result.skippedNonTerminalTree += 1;
+          continue;
+        }
+        // NFM-6223 D1: a live reuse binding pins the workspace — it must not be
+        // archived, nor have its worktree removed or its branch deleted, no
+        // matter how the rest of the delivery assessment reads. The skip is
+        // recorded for audit; the next sweep re-checks the binding, and a
+        // stale-by-policy binding (terminal or soft-deleted issue) is the only
+        // sanctioned cleanup path. This loop check and the guarded archive
+        // statement below agree on the same predicate.
+        const liveBindings = await findLiveExecutionWorkspaceBindingIssues(workspace);
+        if (liveBindings.length > 0) {
+          result.skippedPinnedByBinding += 1;
+          await recordPinnedByBindingSkip(workspace, liveBindings);
           continue;
         }
         if (assessment.workspaceDirty) {
@@ -2780,6 +2858,19 @@ export function executionWorkspaceService(db: Db, opts: ExecutionWorkspaceServic
                   )
                   AND live_run.company_id = ${workspace.companyId}
                   AND live_run.status IN ('queued', 'running')
+              )`,
+              // NFM-6223 D1: re-check the reuse-binding pin under the lifecycle
+              // lock so a binding that lands between the loop check and this
+              // statement fences the archive off, exactly like the live-run and
+              // terminal-tree predicates above.
+              sql<boolean>`NOT EXISTS (
+                SELECT 1
+                FROM ${issues} pinned_issue
+                WHERE pinned_issue.company_id = ${workspace.companyId}
+                  AND pinned_issue.execution_workspace_id = ${workspace.id}
+                  AND pinned_issue.execution_workspace_preference = ${REUSE_EXISTING_WORKSPACE_PREFERENCE}
+                  AND pinned_issue.status NOT IN ('done', 'cancelled')
+                  AND pinned_issue.hidden_at IS NULL
               )`,
               sql<boolean>`NOT EXISTS (
                 WITH RECURSIVE issue_tree(id, status) AS (
