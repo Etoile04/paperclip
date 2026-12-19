@@ -181,6 +181,21 @@ import {
   emitReconciliationAudit,
   type ReconciliationAuditEvent,
 } from "../adr009-reconcile-audit.js";
+
+// NFM-6224 D3a: issue-bound run matching is DUAL. The denormalized
+// context_issue_id column (0317 write path + backfill) is primary so runs
+// bound via the column with the snapshot key unset are visible (the
+// 09:20:40Z mid-flight re-block class, NFM-6222 D3a); the legacy
+// contextSnapshot.issueId fallback is retained so pre-backfill rows and
+// snapshot-style bindings keep their original visibility (behavior
+// otherwise identical to the pre-column predicates).
+function issueBoundRunSql(issueId: string) {
+  return or(
+    eq(heartbeatRuns.contextIssueId, issueId),
+    sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
+  );
+}
+
 const EXECUTION_PATH_HEARTBEAT_RUN_STATUSES = [
   "queued",
   "running",
@@ -1394,11 +1409,12 @@ export function recoveryService(
       .where(
         and(
           eq(heartbeatRuns.companyId, companyId),
-          // NFM-6224 D3a: issue-bound run matching reads the denormalized
-          // context_issue_id column (0317 write path + backfill), not the
-          // snapshot TOAST payload — runs bound via the column with the
-          // snapshot key unset were invisible here (NFM-6222 D3a).
-          eq(heartbeatRuns.contextIssueId, issueId),
+          // NFM-6224 D3a: dual issue-bound run matching (issueBoundRunSql) —
+          // the denormalized context_issue_id column is primary; the snapshot
+          // fallback keeps pre-backfill rows visible (behavior otherwise
+          // identical). Runs bound via the column with the snapshot key
+          // unset were invisible here before (NFM-6222 D3a).
+          issueBoundRunSql(issueId),
         ),
       )
       .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
@@ -1430,7 +1446,7 @@ export function recoveryService(
           eq(heartbeatRuns.companyId, companyId),
           eq(heartbeatRuns.agentId, agentId),
           // NFM-6224 D3a: column-based issue matching (see getLatestIssueRun).
-          eq(heartbeatRuns.contextIssueId, issueId),
+          issueBoundRunSql(issueId),
         ),
       )
       .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
@@ -1459,7 +1475,7 @@ export function recoveryService(
           eq(heartbeatRuns.companyId, companyId),
           eq(heartbeatRuns.agentId, agentId),
           // NFM-6224 D3a: column-based issue matching (see getLatestIssueRun).
-          eq(heartbeatRuns.contextIssueId, issueId),
+          issueBoundRunSql(issueId),
           ...(since
             ? [
                 or(
@@ -1516,7 +1532,7 @@ export function recoveryService(
             // NFM-6224 D3a: column-based issue matching (see getLatestIssueRun) —
             // the liveness guard must see in-flight runs bound via the column
             // (the 09:20:40Z re-block fired mid-flight on such a run).
-            eq(heartbeatRuns.contextIssueId, issueId),
+            issueBoundRunSql(issueId),
             agentId ? eq(heartbeatRuns.agentId, agentId) : sql`true`,
           ),
         )
@@ -1976,7 +1992,7 @@ export function recoveryService(
             eq(heartbeatRuns.companyId, issue.companyId),
             // NFM-6224 D3a: column-based issue matching (see getLatestIssueRun);
             // the id-identity check below still pins this to the latest run.
-            eq(heartbeatRuns.contextIssueId, issue.id),
+            issueBoundRunSql(issue.id),
           ),
         )
         .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
@@ -2231,7 +2247,7 @@ export function recoveryService(
           eq(heartbeatRuns.status, "succeeded"),
           // NFM-6224 D3a: column-based issue matching (see getLatestIssueRun);
           // the interactionId key is not denormalized, so it stays on the snapshot.
-          eq(heartbeatRuns.contextIssueId, issueId),
+          issueBoundRunSql(issueId),
           interactionId
             ? sql`${heartbeatRuns.contextSnapshot} ->> 'interactionId' = ${interactionId}`
             : sql`true`,
@@ -2270,7 +2286,7 @@ export function recoveryService(
           eq(heartbeatRuns.companyId, companyId),
           eq(heartbeatRuns.agentId, agentId),
           // NFM-6224 D3a: column-based issue matching (see getLatestIssueRun).
-          eq(heartbeatRuns.contextIssueId, issueId),
+          issueBoundRunSql(issueId),
           or(
             gte(heartbeatRuns.createdAt, since),
             gte(heartbeatRuns.finishedAt, since),
@@ -2298,7 +2314,7 @@ export function recoveryService(
       .where(
         and(
           eq(heartbeatRuns.companyId, companyId),
-          eq(heartbeatRuns.contextIssueId, issueId),
+          issueBoundRunSql(issueId),
           sql`${heartbeatRuns.contextSnapshot} ->> 'workspaceRecheckOfRunId' = ${terminalRunId}`,
         ),
       )
@@ -4358,7 +4374,7 @@ export function recoveryService(
           // NFM-6224 D3a: column-based issue matching (see getLatestIssueRun);
           // this writer sets both the snapshot key and the column, so the
           // dedup semantics are unchanged.
-          eq(heartbeatRuns.contextIssueId, input.issue.id),
+          issueBoundRunSql(input.issue.id),
         ),
       )
       .orderBy(desc(heartbeatRuns.scheduledRetryAt))
