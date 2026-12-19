@@ -12,7 +12,7 @@ type MonitorDetails = {
   nextCheckAt?: MonitorDate | null;
   attemptCount?: number | null;
   serviceName?: string | null;
-  status?: "scheduled" | "triggered" | "cleared" | null;
+  status?: "scheduled" | "triggered" | "cleared" | "suppressed_blocked" | null;
 };
 
 type MonitorPolicy = {
@@ -40,6 +40,9 @@ export type MonitorDisplayState =
   | "retrying"
   | "due-now"
   | "overdue"
+  // NFM-6224 D2: the arm is real but the issue is blocked, so the scheduler
+  // provably will not dispatch it — the waiting surfaces must not render it.
+  | "suppressed"
   | "cleared"
   | "none";
 
@@ -201,6 +204,13 @@ export function deriveMonitorState(issue: MonitorIssueLike, now: MonitorDate = n
 
   if (runtimeMonitor?.status === "cleared") {
     return { state: "cleared", source, nextCheckAt, attemptCount, serviceName };
+  }
+
+  // NFM-6224 D2: a blocked issue's armed monitor is suppressed, not waiting —
+  // it must not render as scheduled/due/overdue (that is what sent SRE probes
+  // burning ticks on a lane the scheduler provably never dispatches).
+  if (runtimeMonitor?.status === "suppressed_blocked") {
+    return { state: "suppressed", source, nextCheckAt, attemptCount, serviceName };
   }
 
   if (!hasMonitor && !retryIsScheduled) {

@@ -8,6 +8,7 @@ import type {
   IssueExecutionStage,
   IssueExecutionStagePrincipal,
   IssueExecutionState,
+  IssueExecutionMonitorSuppressReason,
   IssueMonitorScheduledBy,
 } from "@paperclipai/shared";
 import { issueExecutionPolicySchema, issueExecutionStateSchema } from "@paperclipai/shared";
@@ -170,14 +171,20 @@ function derivePersistedMonitorState(input: {
   const metadata = scheduledMonitor ? monitorMetadataFromPolicy(scheduledMonitor) : monitorMetadataFromState(fromState);
 
   if (nextCheckAt) {
+    // NFM-6224 D2: a blocked issue's arm is real but the scheduler provably
+    // will not dispatch it while blocked — render the honest suppressed state
+    // (nextCheckAt preserved) instead of a phantom "scheduled".
+    const suppressed = input.issue.status === "blocked";
     return {
-      status: "scheduled",
+      status: suppressed ? "suppressed_blocked" : "scheduled",
       nextCheckAt,
       lastTriggeredAt,
       attemptCount,
       notes,
       scheduledBy,
       ...metadata,
+      suppressedAt: suppressed ? (fromState?.suppressedAt ?? null) : null,
+      suppressedReason: suppressed ? (fromState?.suppressedReason ?? "issue_blocked") : null,
       clearedAt: null,
       clearReason: null,
     };
@@ -217,6 +224,10 @@ function buildScheduledMonitorState(
 ): IssueExecutionMonitorState {
   return {
     status: "scheduled",
+    // NFM-6224 D2: re-scheduling (including a restore from blocked) clears any
+    // recorded suppression — the arm is genuinely dispatchable again.
+    suppressedAt: null,
+    suppressedReason: null,
     nextCheckAt: monitor.nextCheckAt,
     lastTriggeredAt: previous?.lastTriggeredAt ?? null,
     attemptCount: previous?.attemptCount ?? 0,
@@ -234,6 +245,8 @@ function buildTriggeredMonitorState(input: {
 }): IssueExecutionMonitorState {
   return {
     status: "triggered",
+    suppressedAt: null,
+    suppressedReason: null,
     nextCheckAt: null,
     lastTriggeredAt: input.triggeredAt.toISOString(),
     attemptCount: (input.previous?.attemptCount ?? 0) + 1,
@@ -252,6 +265,8 @@ function buildClearedMonitorState(input: {
 }): IssueExecutionMonitorState {
   return {
     status: "cleared",
+    suppressedAt: null,
+    suppressedReason: null,
     nextCheckAt: null,
     lastTriggeredAt: input.previous?.lastTriggeredAt ?? null,
     attemptCount: input.previous?.attemptCount ?? 0,
@@ -265,6 +280,31 @@ function buildClearedMonitorState(input: {
 
 function issueAllowsMonitor(status: string, assigneeAgentId: string | null, assigneeUserId: string | null) {
   return Boolean(assigneeAgentId) && !assigneeUserId && (status === "in_progress" || status === "in_review");
+}
+
+// NFM-6224 D2: suppression records that the arm is real but undispatchable
+// while the issue is blocked — WITHOUT destroying it (nextCheckAt, attempt
+// history, and scheduling metadata all survive). Restoring to
+// in_progress/in_review rebuilds a scheduled state and thereby clears the
+// marker, because the arm genuinely becomes dispatchable again at that point.
+function buildSuppressedMonitorState(input: {
+  previous: IssueExecutionMonitorState | null;
+  suppressedAt: Date;
+  suppressedReason?: IssueExecutionMonitorSuppressReason;
+}): IssueExecutionMonitorState {
+  return {
+    status: "suppressed_blocked",
+    nextCheckAt: input.previous?.nextCheckAt ?? null,
+    lastTriggeredAt: input.previous?.lastTriggeredAt ?? null,
+    attemptCount: input.previous?.attemptCount ?? 0,
+    notes: input.previous?.notes ?? null,
+    scheduledBy: input.previous?.scheduledBy ?? null,
+    ...monitorMetadataFromState(input.previous),
+    suppressedAt: input.suppressedAt.toISOString(),
+    suppressedReason: input.suppressedReason ?? "issue_blocked",
+    clearedAt: null,
+    clearReason: null,
+  };
 }
 
 function monitorClearReasonForIssue(
@@ -1078,14 +1118,48 @@ function applyMonitorTransition(input: TransitionInput, stagePatch: Record<strin
       if (input.monitorExplicitlyUpdated) {
         throw unprocessable(MONITOR_INVALID_MESSAGE);
       }
-      patch.executionPolicy = stripMonitorFromExecutionPolicy(input.policy);
-      patch.monitorNextCheckAt = null;
-      patch.monitorWakeRequestedAt = null;
-      targetMonitorState = buildClearedMonitorState({
-        previous: currentMonitorState,
-        clearReason: invalidReason,
-        clearedAt: new Date(),
-      });
+      // NFM-6224 D2: blocking an issue with a live, within-bounds arm records
+      // suppression WITHOUT destroying the arm. The scheduler's status filter
+      // already refuses to dispatch while blocked, and a restore to
+      // in_progress/in_review genuinely re-enables dispatch, so the arm must
+      // survive the block with nextCheckAt intact. Other invalid statuses
+      // (todo/backlog) keep the strip-and-clear behavior, and a
+      // bounds-exhausted arm is dead regardless of status so it still clears.
+      const blockExhaustedReason =
+        invalidReason === "invalid_status" && nextStatus === "blocked"
+          ? exhaustedMonitorClearReason({
+              monitor: input.policy.monitor,
+              attemptCount: currentMonitorState?.attemptCount ?? 0,
+              now: new Date(),
+            })
+          : null;
+      if (
+        invalidReason === "invalid_status" &&
+        nextStatus === "blocked" &&
+        !blockExhaustedReason
+      ) {
+        // Preserve the original marker when the issue is already suppressed
+        // WITH a persisted marker — repeated patches on a blocked issue must
+        // not churn suppressedAt. (A derived suppressed state without a
+        // marker still needs the marker written.)
+        targetMonitorState =
+          currentMonitorState?.status === "suppressed_blocked" &&
+          currentMonitorState.suppressedAt != null
+            ? currentMonitorState
+            : buildSuppressedMonitorState({
+                previous: currentMonitorState,
+                suppressedAt: new Date(),
+              });
+      } else {
+        patch.executionPolicy = stripMonitorFromExecutionPolicy(input.policy);
+        patch.monitorNextCheckAt = null;
+        patch.monitorWakeRequestedAt = null;
+        targetMonitorState = buildClearedMonitorState({
+          previous: currentMonitorState,
+          clearReason: blockExhaustedReason ?? invalidReason,
+          clearedAt: new Date(),
+        });
+      }
     } else {
       const exhaustedReason = exhaustedMonitorClearReason({
         monitor: input.policy.monitor,

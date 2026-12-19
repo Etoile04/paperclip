@@ -5,6 +5,7 @@ import {
   ISSUE_EXECUTION_MONITOR_KINDS,
   ISSUE_EXECUTION_MONITOR_RECOVERY_POLICIES,
   ISSUE_EXECUTION_MONITOR_STATE_STATUSES,
+  ISSUE_EXECUTION_MONITOR_SUPPRESS_REASONS,
   ISSUE_EXECUTION_POLICY_MODES,
   ISSUE_EXECUTION_STAGE_TYPES,
   ISSUE_EXECUTION_STATE_STATUSES,
@@ -488,6 +489,12 @@ export const issueExecutionMonitorStateSchema = z.object({
     .default(null),
   recoveryPolicy: z
     .enum(ISSUE_EXECUTION_MONITOR_RECOVERY_POLICIES)
+    .nullable()
+    .optional()
+    .default(null),
+  suppressedAt: z.string().datetime().nullable().optional().default(null),
+  suppressedReason: z
+    .enum(ISSUE_EXECUTION_MONITOR_SUPPRESS_REASONS)
     .nullable()
     .optional()
     .default(null),

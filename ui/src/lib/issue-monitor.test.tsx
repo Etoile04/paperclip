@@ -12,6 +12,7 @@ import {
   formatMonitorOffset,
   useMonitorCountdown,
 } from "./issue-monitor";
+import { isWaitingMonitorState } from "../components/IssueMonitorBanner";
 
 describe("monitor time formatting", () => {
   const now = new Date("2026-07-17T19:56:00.000Z");
@@ -193,6 +194,32 @@ describe("deriveMonitorState", () => {
         now,
       ),
     ).toMatchObject({ state: "retrying", source: "scheduled-retry", attemptCount: 2 });
+  });
+
+  it("NFM-6224 D2: renders a suppressed monitor as suppressed, not overdue", () => {
+    // A blocked issue's armed slot must not present as a waiting surface.
+    const derived = deriveMonitorState(
+      {
+        executionState: {
+          monitor: {
+            status: "suppressed_blocked",
+            nextCheckAt: "2026-07-17T18:00:00.000Z",
+            attemptCount: 44,
+            serviceName: "sre-d2g3-soak-tick",
+          },
+        },
+      },
+      now,
+    );
+    expect(derived).toEqual({
+      state: "suppressed",
+      source: "monitor",
+      nextCheckAt: "2026-07-17T18:00:00.000Z",
+      attemptCount: 44,
+      serviceName: "sre-d2g3-soak-tick",
+    });
+    // The suppressed state is not a waiting state, so the banner stays hidden.
+    expect(isWaitingMonitorState(derived.state)).toBe(false);
   });
 });
 

@@ -59,6 +59,7 @@ import {
   heartbeatRunWatchdogDecisions,
   heartbeatRuns,
   contextLinkageFromSnapshot,
+  executionWorkspaces,
   issueAttachments,
   issueComments,
   issueApprovals,
@@ -880,6 +881,79 @@ export function classifyContinuationFailure(
   };
 }
 
+// ─── NFM-6224 D3b: bounded precondition re-check for stale setup_failed terminals ───
+
+const INHERITED_WORKSPACE_REUSE_MESSAGE_MARKERS = [
+  "inherited execution workspace reuse",
+  "could not be restored",
+] as const;
+
+const WORKSPACE_UUID_RE = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i;
+
+/**
+ * Recognizes the inherited-workspace-reuse-unavailable setup_failed shape
+ * (NFM-6222 verdict Q1: "requested inherited execution workspace reuse for
+ * <workspace>, but the workspace could not be restored[ because <cause>].").
+ * Structural source first — the issue's live executionWorkspaceId binding is
+ * what a re-dispatch would reuse — with the message UUID as a regex fallback.
+ * Returns the workspace id to re-validate, or null (fail-closed: re-block).
+ */
+export function parseInheritedWorkspaceReuseUnavailable(
+  error: string | null | undefined,
+  boundWorkspaceId: string | null | undefined,
+): string | null {
+  const message = typeof error === "string" ? error : "";
+  if (!INHERITED_WORKSPACE_REUSE_MESSAGE_MARKERS.every((marker) => message.includes(marker))) {
+    return null;
+  }
+  const bound = readNonEmptyString(boundWorkspaceId);
+  if (bound) return bound;
+  return readNonEmptyString(WORKSPACE_UUID_RE.exec(message)?.[1]);
+}
+
+export type SetupFailedWorkspaceRecheckDecision =
+  | { kind: "enqueue_recheck" }
+  | {
+      kind: "reblock";
+      reason:
+        | "not_setup_failed"
+        | "precondition_shape_unrecognized"
+        | "recheck_budget_spent"
+        | "workspace_still_unavailable";
+    };
+
+/**
+ * Bounded second-chance decision for a stale non-retryable setup_failed
+ * terminal (NFM-6224 D3b.2). Only the proven-repairable shape
+ * (setup_failed + inherited-workspace-reuse-unavailable) with a currently
+ * available binding workspace gets ONE re-check-driven continuation; every
+ * other shape, a spent re-check budget, or a still-unavailable workspace
+ * fails closed to the ordinary re-block. The classification table is
+ * untouched — setup_failed stays non-retryable.
+ */
+export function decideSetupFailedWorkspaceRecheck(input: {
+  errorCode: string | null;
+  runError: string | null | undefined;
+  boundWorkspaceId: string | null | undefined;
+  recheckAttemptSpent: boolean;
+  workspaceAvailable: boolean;
+}): SetupFailedWorkspaceRecheckDecision {
+  if (input.errorCode !== "setup_failed") {
+    return { kind: "reblock", reason: "not_setup_failed" };
+  }
+  const workspaceId = parseInheritedWorkspaceReuseUnavailable(input.runError, input.boundWorkspaceId);
+  if (!workspaceId) {
+    return { kind: "reblock", reason: "precondition_shape_unrecognized" };
+  }
+  if (input.recheckAttemptSpent) {
+    return { kind: "reblock", reason: "recheck_budget_spent" };
+  }
+  if (!input.workspaceAvailable) {
+    return { kind: "reblock", reason: "workspace_still_unavailable" };
+  }
+  return { kind: "enqueue_recheck" };
+}
+
 // NFM-4279: an `in_progress` delegation parent with open children that are
 // actively executing owns a valid disposition — the children hold the next
 // action, so the missing-disposition handoff machinery must not fire.
@@ -1320,7 +1394,11 @@ export function recoveryService(
       .where(
         and(
           eq(heartbeatRuns.companyId, companyId),
-          sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
+          // NFM-6224 D3a: issue-bound run matching reads the denormalized
+          // context_issue_id column (0317 write path + backfill), not the
+          // snapshot TOAST payload — runs bound via the column with the
+          // snapshot key unset were invisible here (NFM-6222 D3a).
+          eq(heartbeatRuns.contextIssueId, issueId),
         ),
       )
       .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
@@ -1351,7 +1429,8 @@ export function recoveryService(
         and(
           eq(heartbeatRuns.companyId, companyId),
           eq(heartbeatRuns.agentId, agentId),
-          sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
+          // NFM-6224 D3a: column-based issue matching (see getLatestIssueRun).
+          eq(heartbeatRuns.contextIssueId, issueId),
         ),
       )
       .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
@@ -1379,7 +1458,8 @@ export function recoveryService(
         and(
           eq(heartbeatRuns.companyId, companyId),
           eq(heartbeatRuns.agentId, agentId),
-          sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
+          // NFM-6224 D3a: column-based issue matching (see getLatestIssueRun).
+          eq(heartbeatRuns.contextIssueId, issueId),
           ...(since
             ? [
                 or(
@@ -1433,7 +1513,10 @@ export function recoveryService(
             inArray(heartbeatRuns.status, [
               ...EXECUTION_PATH_HEARTBEAT_RUN_STATUSES,
             ]),
-            sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
+            // NFM-6224 D3a: column-based issue matching (see getLatestIssueRun) —
+            // the liveness guard must see in-flight runs bound via the column
+            // (the 09:20:40Z re-block fired mid-flight on such a run).
+            eq(heartbeatRuns.contextIssueId, issueId),
             agentId ? eq(heartbeatRuns.agentId, agentId) : sql`true`,
           ),
         )
@@ -1891,7 +1974,9 @@ export function recoveryService(
         .where(
           and(
             eq(heartbeatRuns.companyId, issue.companyId),
-            sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issue.id}`,
+            // NFM-6224 D3a: column-based issue matching (see getLatestIssueRun);
+            // the id-identity check below still pins this to the latest run.
+            eq(heartbeatRuns.contextIssueId, issue.id),
           ),
         )
         .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
@@ -2144,7 +2229,9 @@ export function recoveryService(
           eq(heartbeatRuns.companyId, companyId),
           eq(heartbeatRuns.agentId, agentId),
           eq(heartbeatRuns.status, "succeeded"),
-          sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
+          // NFM-6224 D3a: column-based issue matching (see getLatestIssueRun);
+          // the interactionId key is not denormalized, so it stays on the snapshot.
+          eq(heartbeatRuns.contextIssueId, issueId),
           interactionId
             ? sql`${heartbeatRuns.contextSnapshot} ->> 'interactionId' = ${interactionId}`
             : sql`true`,
@@ -2182,7 +2269,8 @@ export function recoveryService(
         and(
           eq(heartbeatRuns.companyId, companyId),
           eq(heartbeatRuns.agentId, agentId),
-          sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${issueId}`,
+          // NFM-6224 D3a: column-based issue matching (see getLatestIssueRun).
+          eq(heartbeatRuns.contextIssueId, issueId),
           or(
             gte(heartbeatRuns.createdAt, since),
             gte(heartbeatRuns.finishedAt, since),
@@ -2192,6 +2280,56 @@ export function recoveryService(
       .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
       .limit(1)
       .then((rows) => rows[0] ?? null);
+  }
+
+  // NFM-6224 D3b: has the one bounded re-check-driven continuation for this
+  // terminal run already been enqueued? The recheck dispatch carries
+  // `workspaceRecheckOfRunId` in its recovery context naming the terminal run
+  // it was granted against; any issue-bound run carrying that marker (live or
+  // terminal) means the second chance is spent.
+  async function hasWorkspaceRecheckAttempt(
+    companyId: string,
+    issueId: string,
+    terminalRunId: string,
+  ) {
+    const rows = await db
+      .select({ id: heartbeatRuns.id })
+      .from(heartbeatRuns)
+      .where(
+        and(
+          eq(heartbeatRuns.companyId, companyId),
+          eq(heartbeatRuns.contextIssueId, issueId),
+          sql`${heartbeatRuns.contextSnapshot} ->> 'workspaceRecheckOfRunId' = ${terminalRunId}`,
+        ),
+      )
+      .limit(1);
+    return rows.length > 0;
+  }
+
+  // NFM-6224 D3b: read-only availability probe for the issue's bound execution
+  // workspace — the row must exist and not be archived. Mirrors the
+  // `existingExecutionWorkspaceAvailable` semantics the dispatch path itself
+  // uses (resolveExecutionWorkspaceReuseRequestForIssue); the heavy
+  // restore/provision stays in the normal dispatch path
+  // (ensurePersistedExecutionWorkspaceAvailable), which the recheck-driven
+  // continuation run goes through like any fresh dispatch.
+  async function isExecutionWorkspaceBindingAvailable(
+    companyId: string,
+    workspaceId: string | null | undefined,
+  ) {
+    const id = readNonEmptyString(workspaceId);
+    if (!id) return false;
+    const [row] = await db
+      .select({ status: executionWorkspaces.status })
+      .from(executionWorkspaces)
+      .where(
+        and(
+          eq(executionWorkspaces.companyId, companyId),
+          eq(executionWorkspaces.id, id),
+        ),
+      )
+      .limit(1);
+    return Boolean(row) && row!.status !== "archived";
   }
 
   // GGU-809: visible-progress signal for stranded-recovery escalation guard.
@@ -4217,7 +4355,10 @@ export function recoveryService(
           eq(heartbeatRuns.companyId, input.issue.companyId),
           eq(heartbeatRuns.agentId, input.agentId),
           eq(heartbeatRuns.status, "scheduled_retry"),
-          sql`${heartbeatRuns.contextSnapshot} ->> 'issueId' = ${input.issue.id}`,
+          // NFM-6224 D3a: column-based issue matching (see getLatestIssueRun);
+          // this writer sets both the snapshot key and the column, so the
+          // dedup semantics are unchanged.
+          eq(heartbeatRuns.contextIssueId, input.issue.id),
         ),
       )
       .orderBy(desc(heartbeatRuns.scheduledRetryAt))
@@ -6022,6 +6163,9 @@ export function recoveryService(
       escalated: 0,
       waitingOnReviewResolved: 0,
       providerQuotaMonitored: 0,
+      // NFM-6224 D3b: bounded second-chance continuations enqueued for a stale
+      // setup_failed terminal whose workspace precondition has been repaired.
+      workspaceRecheckEnqueued: 0,
       recentProgressExempted: 0,
       operatorCancelExempted: 0,
       onboardingFirstTaskExempted: 0,
@@ -7125,6 +7269,60 @@ export function recoveryService(
         }
 
         if (classification.kind === "non_retryable") {
+          // NFM-6224 D3b.1 (hard stop): never escalate/re-block while an
+          // execution path bound to the issue exists — the 09:20:40Z re-block
+          // fired mid-flight on a live column-bound run (NFM-6222 D3b(c)).
+          // Column-based matching per D3a makes this guard see such runs.
+          if (await hasActiveExecutionPath(issue.companyId, issue.id, null)) {
+            result.skipped += 1;
+            continue;
+          }
+
+          // NFM-6224 D3b.2: before re-blocking on a stale setup_failed
+          // terminal, re-validate the workspace precondition and grant exactly
+          // ONE bounded continuation dispatch if it has been repaired. Every
+          // other shape, a spent re-check budget, or a still-unavailable
+          // workspace fails closed to the ordinary re-block below; the
+          // classification table is untouched (setup_failed stays
+          // non-retryable).
+          if (latestRun && classification.errorCode === "setup_failed") {
+            const latestRunContext = parseObject(latestRun.contextSnapshot);
+            const recheckAttemptSpent =
+              readNonEmptyString(latestRunContext.workspaceRecheckOfRunId) !== null ||
+              (await hasWorkspaceRecheckAttempt(issue.companyId, issue.id, latestRun.id));
+            const recheckDecision = decideSetupFailedWorkspaceRecheck({
+              errorCode: classification.errorCode,
+              runError: latestRun.error ?? null,
+              boundWorkspaceId: issue.executionWorkspaceId ?? null,
+              recheckAttemptSpent,
+              workspaceAvailable: await isExecutionWorkspaceBindingAvailable(
+                issue.companyId,
+                issue.executionWorkspaceId,
+              ),
+            });
+            if (recheckDecision.kind === "enqueue_recheck") {
+              const queued = await enqueueStrandedIssueRecovery({
+                issueId: issue.id,
+                agentId,
+                reason: "issue_continuation_needed",
+                retryReason: "issue_continuation_needed",
+                source: "issue.setup_failed_workspace_recheck",
+                // Bounded by the marker: this names the terminal run the
+                // second chance was granted against. If the recheck run fails
+                // again with the same shape, its own marker puts it back on
+                // the fail-closed re-block path — no infinite loops.
+                extraContext: { workspaceRecheckOfRunId: latestRun.id },
+              });
+              if (queued) {
+                result.workspaceRecheckEnqueued += 1;
+                result.issueIds.push(issue.id);
+                continue;
+              }
+              // Enqueue refused (another authority owns the wake) — fall
+              // through to the fail-closed re-block.
+            }
+          }
+
           const updated = await escalateStrandedAssignedIssue({
             issue,
             previousStatus: "in_progress",

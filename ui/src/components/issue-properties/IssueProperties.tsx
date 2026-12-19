@@ -1303,12 +1303,19 @@ export function IssueProperties({
   const monitorRelative = monitorNextCheckAt ? formatMonitorEta(monitorNextCheckAt, monitorNow) : null;
   const monitorIsDueNow = monitorRelative === "due now";
   const monitorIsOverdue = Boolean(monitorRelative?.startsWith("overdue by "));
-  const monitorPrimary = monitorNextCheckAt
+  // NFM-6224 D2: a blocked issue's armed monitor is suppressed, not waiting —
+  // render the honest state instead of a phantom "overdue" countdown.
+  const monitorSuppressed = monitorState?.status === "suppressed_blocked";
+  const monitorPrimary = monitorSuppressed
+    ? "Suppressed — issue blocked"
+    : monitorNextCheckAt
     ? formatMonitorEtaLabel(monitorNextCheckAt, monitorNow)
     : monitorState?.status === "cleared"
       ? "Cleared"
       : "None";
-  const monitorSecondary = monitorNextCheckAt
+  const monitorSecondary = monitorSuppressed
+    ? "Monitor intact; dispatch resumes when the issue is unblocked"
+    : monitorNextCheckAt
     ? monitorIsDueNow
       ? "checking momentarily…"
       : `${formatMonitorAbsolute(monitorNextCheckAt, {}, monitorNow)}${monitorIsOverdue ? " · fires on next tick" : monitorAttemptCount > 0 ? ` · Attempt ${monitorAttemptCount}` : ""}`

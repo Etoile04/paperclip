@@ -9,6 +9,7 @@ import type {
   IssueExecutionMonitorKind,
   IssueExecutionMonitorRecoveryPolicy,
   IssueExecutionMonitorStateStatus,
+  IssueExecutionMonitorSuppressReason,
   IssueExecutionDecisionOutcome,
   IssueMonitorScheduledBy,
   IssueExecutionPolicyMode,
@@ -700,6 +701,13 @@ export interface IssueExecutionMonitorState {
   recoveryPolicy?: IssueExecutionMonitorRecoveryPolicy | null;
   clearedAt: string | null;
   clearReason: IssueExecutionMonitorClearReason | null;
+  /**
+   * NFM-6224 D2: present while the issue is blocked with an intact arm —
+   * the monitor is real but the scheduler provably will not dispatch it
+   * while blocked. Cleared (null) on restore to in_progress/in_review.
+   */
+  suppressedAt?: string | null;
+  suppressedReason?: IssueExecutionMonitorSuppressReason | null;
 }
 
 export interface IssueReviewRequest {

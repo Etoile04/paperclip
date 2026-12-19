@@ -540,8 +540,16 @@ export type IssueExecutionMonitorRecoveryPolicy =
 export const ISSUE_EXECUTION_STATE_STATUSES = ["idle", "pending", "changes_requested", "completed"] as const;
 export type IssueExecutionStateStatus = (typeof ISSUE_EXECUTION_STATE_STATUSES)[number];
 
-export const ISSUE_EXECUTION_MONITOR_STATE_STATUSES = ["scheduled", "triggered", "cleared"] as const;
+// NFM-6224 D2: `suppressed_blocked` records monitor suppression on a blocked
+// issue without destroying the arm — nextCheckAt is preserved and dispatch
+// stays gated off (scheduler filters unchanged); the marker is cleared when
+// the issue transitions back to in_progress/in_review, where the arm
+// genuinely becomes dispatchable again.
+export const ISSUE_EXECUTION_MONITOR_STATE_STATUSES = ["scheduled", "triggered", "cleared", "suppressed_blocked"] as const;
 export type IssueExecutionMonitorStateStatus = (typeof ISSUE_EXECUTION_MONITOR_STATE_STATUSES)[number];
+
+export const ISSUE_EXECUTION_MONITOR_SUPPRESS_REASONS = ["issue_blocked"] as const;
+export type IssueExecutionMonitorSuppressReason = (typeof ISSUE_EXECUTION_MONITOR_SUPPRESS_REASONS)[number];
 
 export const ISSUE_EXECUTION_MONITOR_CLEAR_REASONS = [
   "manual",
