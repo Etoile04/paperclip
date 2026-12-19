@@ -17,6 +17,15 @@ import type { IndexParityBaselineEntry } from "./index-parity.js";
  * Index shape comparison includes the access method, so a method
  * divergence can no longer hide inside an equivalent body.
  *
+ *
+ * Refreshed 2026-12-19 (NFM-6226 release leg, post-0318 at bfbd8026e):
+ * pruned the 10 live-only relief entries the 2026-12-15 refresh predicted
+ * would go stale once their declaring migrations merged — 0315
+ * (NFM-6197: heartbeat_runs_company_origin_issue_idx) and 0316 (NFM-6199:
+ * the nine NFM-6188/6195 CONCURRENTLY relief indexes adopted from
+ * upstream). All ten are now chain-covered; no findings remain
+ * unaccounted (live-only-not-in-baseline = 0 at refresh time).
+ *
  * Regenerate the raw entry list with:
  *   pnpm --filter @paperclipai/db exec tsx src/check-index-parity.ts --write-baseline
  * then review each entry, describe it, and fold it in here. Ids are
@@ -24,7 +33,7 @@ import type { IndexParityBaselineEntry } from "./index-parity.js";
  * that renames files or indexes invalidates the affected ids, and the
  * gate reports stale baseline ids so the baseline gets re-reviewed.
  */
-export const INDEX_PARITY_BASELINE_REVIEWED = "2026-12-15";
+export const INDEX_PARITY_BASELINE_REVIEWED = "2026-12-19";
 
 export const INDEX_PARITY_BASELINE: readonly IndexParityBaselineEntry[] = [
   {
@@ -522,85 +531,5 @@ export const INDEX_PARITY_BASELINE: readonly IndexParityBaselineEntry[] = [
     table: "heartbeat_run_events_default",
     index: "heartbeat_run_events_default_run_id_seq_created_at_idx",
     reason: "Partition-local index on a monthly heartbeat_run_events partition; the parent shape is chain-defined (NFM-6196 divergence class).",
-  },
-  {
-    id: "ec7d151cc044e111",
-    rule: "live-only-index",
-    source: "live",
-    table: "heartbeat_runs",
-    index: "heartbeat_runs_company_origin_issue_idx",
-    reason: "Live-relief index created CONCURRENTLY ahead of the chain migration that declares it (NFM-6195/NFM-6197); this entry goes stale once the declaring migration merges into the chain.",
-  },
-  {
-    id: "9d98085c53a92e33",
-    rule: "live-only-index",
-    source: "live",
-    table: "cost_events",
-    index: "cost_events_company_project_occurred_idx",
-    reason: "Live-relief index created CONCURRENTLY on 2026-12-14/15 during the NFM-6188/NFM-6195 latency incident remediation; chain adoption is tracked as a follow-up and this entry goes stale once the declaring migration merges.",
-  },
-  {
-    id: "9916af6066a6aae1",
-    rule: "live-only-index",
-    source: "live",
-    table: "heartbeat_runs",
-    index: "heartbeat_runs_company_context_issue_created_idx",
-    reason: "Live-relief index created CONCURRENTLY on 2026-12-14/15 during the NFM-6188/NFM-6195 latency incident remediation; chain adoption is tracked as a follow-up and this entry goes stale once the declaring migration merges.",
-  },
-  {
-    id: "63fb796638f3ea0c",
-    rule: "live-only-index",
-    source: "live",
-    table: "heartbeat_runs",
-    index: "heartbeat_runs_company_finished_idx",
-    reason: "Live-relief index created CONCURRENTLY on 2026-12-14/15 during the NFM-6188/NFM-6195 latency incident remediation; chain adoption is tracked as a follow-up and this entry goes stale once the declaring migration merges.",
-  },
-  {
-    id: "88e7f09f21a6169b",
-    rule: "live-only-index",
-    source: "live",
-    table: "heartbeat_runs",
-    index: "heartbeat_runs_company_native_session_idx",
-    reason: "Live-relief index created CONCURRENTLY on 2026-12-14/15 during the NFM-6188/NFM-6195 latency incident remediation; chain adoption is tracked as a follow-up and this entry goes stale once the declaring migration merges.",
-  },
-  {
-    id: "3312e69f6a6c004e",
-    rule: "live-only-index",
-    source: "live",
-    table: "heartbeat_runs",
-    index: "heartbeat_runs_company_wake_comment_idx",
-    reason: "Live-relief index created CONCURRENTLY on 2026-12-14/15 during the NFM-6188/NFM-6195 latency incident remediation; chain adoption is tracked as a follow-up and this entry goes stale once the declaring migration merges.",
-  },
-  {
-    id: "0b604323d53eea75",
-    rule: "live-only-index",
-    source: "live",
-    table: "issue_comments",
-    index: "issue_comments_company_agent_author_idx",
-    reason: "Live-relief index created CONCURRENTLY on 2026-12-14/15 during the NFM-6188/NFM-6195 latency incident remediation; chain adoption is tracked as a follow-up and this entry goes stale once the declaring migration merges.",
-  },
-  {
-    id: "5bfacd60f1519542",
-    rule: "live-only-index",
-    source: "live",
-    table: "issues",
-    index: "issues_company_agent_creator_idx",
-    reason: "Live-relief index created CONCURRENTLY on 2026-12-14/15 during the NFM-6188/NFM-6195 latency incident remediation; chain adoption is tracked as a follow-up and this entry goes stale once the declaring migration merges.",
-  },
-  {
-    id: "a30e318f797c06bc",
-    rule: "live-only-index",
-    source: "live",
-    table: "issues",
-    index: "issues_company_checkout_run_idx",
-    reason: "Live-relief index created CONCURRENTLY on 2026-12-14/15 during the NFM-6188/NFM-6195 latency incident remediation; chain adoption is tracked as a follow-up and this entry goes stale once the declaring migration merges.",
-  },
-  {
-    id: "c0e814c1c096412f",
-    rule: "live-only-index",
-    source: "live",
-    table: "issues",
-    index: "issues_company_execution_run_idx",
-    reason: "Live-relief index created CONCURRENTLY on 2026-12-14/15 during the NFM-6188/NFM-6195 latency incident remediation; chain adoption is tracked as a follow-up and this entry goes stale once the declaring migration merges.",
   },
 ];
