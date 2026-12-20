@@ -613,6 +613,71 @@ describeEmbeddedPostgres("run-dispatch postgres adapter", () => {
       });
     });
 
+    it("keeps an interaction_pending wake queued for a non-assignee addressee", async () => {
+      // NFM-6232: the run-completion staleness gate must not classify an
+      // interaction-service wake (source issue.interaction.created, no
+      // commentId) as "reassigned" just because its addressee differs from
+      // the issue assignee — that orphans formal review deliveries.
+      const { companyId, agentId } = await seedCompanyAndAgent();
+      const reviewerAgentId = randomUUID();
+      await seedAgent({ id: reviewerAgentId, companyId, name: "CodeReviewer" });
+      const issueId = randomUUID();
+      await seedIssue({ companyId, issueId, status: "in_progress", assigneeAgentId: agentId });
+
+      const adapter = createPostgresRunDispatchAdapter(db);
+      const runId = await seedRun({
+        companyId,
+        agentId: reviewerAgentId,
+        contextSnapshot: {
+          issueId,
+          wakeReason: "interaction_pending",
+          interactionId: randomUUID(),
+          mutation: "interaction",
+          source: "issue.interaction.created",
+        },
+      });
+      const result = await adapter.cancelStaleQueuedRun({
+        runId,
+        companyId,
+        expectedStatus: "queued",
+        now: new Date(),
+      });
+
+      expect(result).toMatchObject({ outcome: "not_stale" });
+      const persisted = await db
+        .select({ status: heartbeatRuns.status })
+        .from(heartbeatRuns)
+        .where(eq(heartbeatRuns.id, runId))
+        .then((rows) => rows[0]);
+      expect(persisted?.status).toBe("queued");
+    });
+
+    it("still cancels an interaction_pending wake that lost its interaction id", async () => {
+      const { companyId, agentId } = await seedCompanyAndAgent();
+      const reviewerAgentId = randomUUID();
+      await seedAgent({ id: reviewerAgentId, companyId, name: "CodeReviewer" });
+      const issueId = randomUUID();
+      await seedIssue({ companyId, issueId, status: "in_progress", assigneeAgentId: agentId });
+
+      const adapter = createPostgresRunDispatchAdapter(db);
+      const runId = await seedRun({
+        companyId,
+        agentId: reviewerAgentId,
+        contextSnapshot: { issueId, wakeReason: "interaction_pending" },
+      });
+      const result = await adapter.cancelStaleQueuedRun({
+        runId,
+        companyId,
+        expectedStatus: "queued",
+        now: new Date(),
+      });
+
+      expect(result).toMatchObject({
+        outcome: "cancelled",
+        errorCode: "issue_assignee_changed",
+      });
+    });
+
     it(
       "reads the locked issue state and cancels in the same semantic transaction",
       async () => {
