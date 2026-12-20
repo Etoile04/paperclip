@@ -14,6 +14,7 @@ import {
   selectPaperclipPromptSections,
   selectInitialCommunicationGuidance,
   joinPromptSections,
+  paperclipWakePayloadView,
   stringifyPaperclipWakePayload,
   paperclipWakeCommentsArePromptOwned,
 } from "@paperclipai/adapter-utils/server-utils";
@@ -1115,7 +1116,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   });
   const structuredWakeJson = paperclipWakeCommentsArePromptOwned(ctx.context)
     ? null
-    : stringifyPaperclipWakePayload(ctx.context.paperclipWake, {
+    : stringifyPaperclipWakePayload(paperclipWakePayloadView(ctx.context), {
         omitIssueDescription: Boolean(taskContextNote),
       });
   const wakeText = buildWakeText(

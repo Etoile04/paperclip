@@ -20,6 +20,7 @@ import {
 import {
   isPaperclipExternalChatContractTurn,
   isPaperclipExternalChatQuestionResponseTurn,
+  paperclipWakePayloadView,
   selectPaperclipPromptSections,
 } from "@paperclipai/adapter-utils/server-utils";
 
@@ -51,6 +52,12 @@ export function buildNativeExecutionInput(input: {
    * that legacy adapters place in their provider prompt.
    */
   wakePayload?: unknown;
+  /**
+   * NFM-6233: the executionContinuation envelope for this run, stored once at
+   * the context snapshot's top level. The persisted wake payload omits its own
+   * copy, so the delivered view is rebuilt here from this field.
+   */
+  executionContinuation?: unknown;
   /** Additive source ownership emitted by the server task/wake builders. */
   turnContext?: unknown;
   resumedSession?: boolean;
@@ -118,6 +125,13 @@ export function buildNativeExecutionInput(input: {
     !Array.isArray(input.wakePayload)
       ? (input.wakePayload as Record<string, unknown>)
       : null;
+  // NFM-6233: the wake payload is persisted without the executionContinuation
+  // copy (it lives at the snapshot's top level), so rebuild the delivered view
+  // from the envelope the caller passes alongside it.
+  const wakeView = paperclipWakePayloadView({
+    paperclipWake: wake,
+    executionContinuation: input.executionContinuation,
+  });
   const question = wake?.externalChatQuestionResponse
     ? input.interactionResponses?.find(
         (response) =>
@@ -150,13 +164,13 @@ export function buildNativeExecutionInput(input: {
   const wakePayload =
     question && typeof answerSummary === "string"
       ? {
-          ...wake,
+          ...wakeView,
           questionResponse: {
             interactionId: question.interactionId,
             summaryMarkdown: answerSummary,
           },
         }
-      : input.wakePayload;
+      : wakeView;
   // Build the full bootstrap through the same owner as legacy adapters.
   // Verified native resume selection stays at the existing session boundary.
   const { taskContextNote, wakePrompt } = selectPaperclipPromptSections({
@@ -193,7 +207,7 @@ export function buildNativeExecutionInput(input: {
     } : {}),
     ...(input.resumedSession && input.previousTurn && !input.conversationMode ? {
       continuationPrompt: buildNativeContinuationPrompt({
-        wakePayload: input.wakePayload,
+        wakePayload: wakePayload,
         previousRunId: input.previousTurn.runId,
         previousIssue: input.previousTurn.task,
         allowExternalChat: true,

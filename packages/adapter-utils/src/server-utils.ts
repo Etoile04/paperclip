@@ -2211,6 +2211,38 @@ export function selectPaperclipTaskMarkdown(
 }
 
 /**
+ * NFM-6233 — the executionContinuation envelope is persisted once, at the
+ * context snapshot's top level; the wake payload no longer carries a second
+ * copy. Read paths that consume the envelope under the wake key re-inject the
+ * top-level copy through this view. A payload that still carries its own copy
+ * (rows persisted before the dedup, queued seeds) keeps it, and a snapshot
+ * with neither copy is returned unchanged, so normalization semantics stay
+ * identical across all three storage shapes.
+ */
+export function paperclipWakePayloadView(
+  context: Record<string, unknown> | null | undefined,
+): Record<string, unknown> {
+  const wake = parseObject(context?.paperclipWake);
+  if ("executionContinuation" in wake) return wake;
+  if (!context || !("executionContinuation" in context)) return wake;
+  return { ...wake, executionContinuation: context.executionContinuation };
+}
+
+/**
+ * Persist-side twin of {@link paperclipWakePayloadView}: the dispatch flow
+ * strips the envelope from the wake payload before the snapshot is written so
+ * the run row stores it exactly once, at the snapshot's top level.
+ */
+export function omitWakePayloadStoredContinuation(
+  payload: unknown,
+): Record<string, unknown> {
+  const wake = parseObject(payload);
+  if (!("executionContinuation" in wake)) return wake;
+  const { executionContinuation: _storedCopy, ...rest } = wake;
+  return rest;
+}
+
+/**
  * Select Paperclip-owned sections together, at the actual provider attempt.
  * Assignment Markdown owns the brief; the wake renderer owns current events.
  * Adapters choose carriers and templates, not a second task/context policy.
@@ -2229,7 +2261,7 @@ export function selectPaperclipPromptSections(
   const taskContextNote = selectPaperclipTaskMarkdown(context, options);
   return {
     taskContextNote,
-    wakePrompt: renderPaperclipWakePrompt(context?.paperclipWake, {
+    wakePrompt: renderPaperclipWakePrompt(paperclipWakePayloadView(context), {
       resumedSession: options.resumedSession,
       includeExecutionContract: options.includeExecutionContract,
       nativeWakeReaderAvailable: options.nativeWakeReaderAvailable,

@@ -96,3 +96,44 @@ describe("wake context", () => {
    expect(isNonAssigneeWorkspaceBusyRetry("ai_connection_pool_wait", { aiConnectionBusyDeferredWhileAssignee: false })).toBe(true);
    expect(isNonAssigneeWorkspaceBusyRetry("ai_connection_pool_wait", { aiConnectionBusyDeferredWhileAssignee: true })).toBe(false);
  });
+
+// NFM-6233 — deduped snapshots store the executionContinuation envelope only
+// at the snapshot's top level and strip it from the wake payload. These
+// classifiers never read the envelope (they decide on top-level snapshot
+// fields), so a deduped snapshot and its legacy twin must classify identically.
+describe("deduped snapshot classifier parity", () => {
+  const envelope = { version: 1, objective: "obj", messages: [] };
+  const legacySnapshot = {
+    wakeReason: "issue_commented",
+    wakeCommentId: "c1",
+    interactionId: "i1",
+    interactionStatus: "accepted",
+    mutation: "interaction",
+    paperclipWake: { reason: "issue_commented", executionContinuation: envelope },
+    executionContinuation: envelope,
+  };
+  const dedupedSnapshot = {
+    ...legacySnapshot,
+    paperclipWake: { reason: "issue_commented" },
+  };
+  const allowed = new Set(["issue_commented"]);
+
+  it("deriveCommentId is identical on both shapes", () => {
+    expect(deriveCommentId(dedupedSnapshot)).toBe(deriveCommentId(legacySnapshot));
+    expect(deriveCommentId(dedupedSnapshot)).toBe("c1");
+  });
+
+  it("allowsIssueInteractionWake is identical on both shapes", () => {
+    expect(allowsIssueInteractionWake(dedupedSnapshot, allowed)).toBe(
+      allowsIssueInteractionWake(legacySnapshot, allowed),
+    );
+    expect(allowsIssueInteractionWake(dedupedSnapshot, allowed)).toBe(true);
+  });
+
+  it("isResolvedInteractionContinuationWakeContext is identical on both shapes", () => {
+    expect(isResolvedInteractionContinuationWakeContext(dedupedSnapshot)).toBe(
+      isResolvedInteractionContinuationWakeContext(legacySnapshot),
+    );
+    expect(isResolvedInteractionContinuationWakeContext(dedupedSnapshot)).toBe(true);
+  });
+});

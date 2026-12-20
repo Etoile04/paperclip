@@ -10,6 +10,7 @@ import {
   readPaperclipIssueWorkModeFromContext,
   selectPaperclipPromptSections,
   isPaperclipRecoveryWakePayload,
+  paperclipWakePayloadView,
   stringifyPaperclipWakePayload,
   paperclipWakeCommentsArePromptOwned,
 } from "@paperclipai/adapter-utils/server-utils";
@@ -280,7 +281,7 @@ function buildInput(ctx: AdapterExecutionContext, paperclipApiUrl: string | null
   });
   const wakePayloadJson = paperclipWakeCommentsArePromptOwned(ctx.context)
     ? null
-    : stringifyPaperclipWakePayload(ctx.context.paperclipWake, {
+    : stringifyPaperclipWakePayload(paperclipWakePayloadView(ctx.context), {
         omitIssueDescription: Boolean(taskMarkdown),
       });
   const sessionHandoff = nonEmpty(ctx.context.paperclipSessionHandoffMarkdown);

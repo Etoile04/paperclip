@@ -37,6 +37,7 @@ import {
   DEFAULT_PAPERCLIP_CONVERSATION_PROMPT_TEMPLATE,
   joinPromptSections,
   selectPaperclipPromptSections,
+  paperclipWakePayloadView,
   stringifyPaperclipWakePayload,
   isPaperclipRecoveryWakePayload,
 } from "@paperclipai/adapter-utils/server-utils";
@@ -171,7 +172,10 @@ export function buildPrompt(
   // assembly uses the ownership-aware assignment variant below.
   const paperclipTaskMarkdown = cfgString(context.paperclipTaskMarkdown)?.trim() || "";
   const sessionHandoffMarkdown = cfgString(context.paperclipSessionHandoffMarkdown)?.trim() || "";
-  const wakePayloadJson = stringifyPaperclipWakePayload(context.paperclipWake) || "";
+  // NFM-6233: re-inject the top-level executionContinuation copy for the
+  // delivered wake payload (the persisted snapshot stores it once).
+  const wakePayloadJson =
+    stringifyPaperclipWakePayload(paperclipWakePayloadView(context)) || "";
 
   const vars: Record<string, unknown> = {
     agentId: ctx.agent?.id || "",

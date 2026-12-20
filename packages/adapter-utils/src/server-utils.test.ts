@@ -19,12 +19,16 @@ import {
   isPaperclipExternalChatContractTurn,
   isPaperclipExternalChatQuestionResponseTurn,
   isPaperclipExternalChatTurn,
+  normalizePaperclipWakePayload,
   materializePaperclipSkillCopy,
   PAPERCLIP_OPERATIONAL_SKILL_KEY,
   refreshPaperclipWorkspaceEnvForExecution,
+  omitWakePayloadStoredContinuation,
+  paperclipWakePayloadView,
   renderPaperclipWakePrompt,
   resolveLegacyPaperclipDesiredSkillNames,
   resolvePaperclipDesiredSkillNames,
+  selectPaperclipPromptSections,
   selectPaperclipTaskMarkdown,
   selectInitialCommunicationGuidance,
   hydrateFreshSessionHandoff,
@@ -3960,5 +3964,179 @@ describe("wake continuation comment ownership", () => {
       executionContinuation: { ...continuation([]), objective },
     }, { suppressIssueDescription: true });
     expect(legacy).toContain(`"objective":"${objective}"`);
+  });
+});
+
+// NFM-6233 — the executionContinuation envelope is stored once, at the context
+// snapshot's top level. The wake payload no longer carries a second copy, and
+// every consumer that reads the envelope under the wake key re-injects the
+// top-level copy through paperclipWakePayloadView. Legacy snapshots that still
+// carry the in-wake copy keep rendering from it.
+describe("paperclipWakePayloadView", () => {
+  const envelope = {
+    version: 1,
+    objective: "Implement the storage bound",
+    messages: [
+      {
+        id: "c1",
+        authorType: "user",
+        authorId: "user-1",
+        body: "please bound the result",
+        createdAt: "2026-12-20T00:00:00.000Z",
+        updatedAt: "2026-12-20T00:00:00.000Z",
+        deleted: false,
+      },
+    ],
+    resumeDelta: { baseRunId: "run-1", messages: [] },
+  };
+
+  it("returns the wake copy untouched when the payload already carries the envelope (legacy rows)", () => {
+    const wake = { reason: "issue_assigned", executionContinuation: envelope };
+    const context = { paperclipWake: wake, executionContinuation: envelope };
+    expect(paperclipWakePayloadView(context)).toBe(context.paperclipWake);
+  });
+
+  it("re-injects the top-level envelope when the wake payload omitted it (deduped rows)", () => {
+    const context = {
+      paperclipWake: { reason: "issue_assigned", comments: [] },
+      executionContinuation: envelope,
+    };
+    expect(paperclipWakePayloadView(context)).toEqual({
+      reason: "issue_assigned",
+      comments: [],
+      executionContinuation: envelope,
+    });
+  });
+
+  it("does not mutate the stored wake payload when re-injecting", () => {
+    const wake = { reason: "issue_assigned" };
+    const context = { paperclipWake: wake, executionContinuation: envelope };
+    const view = paperclipWakePayloadView(context);
+    expect(view).not.toBe(wake);
+    expect("executionContinuation" in wake).toBe(false);
+  });
+
+  it("re-injects an explicit null so normalization stays identical to the legacy null shape", () => {
+    const context = { paperclipWake: { reason: "heartbeat_timer" }, executionContinuation: null };
+    expect(paperclipWakePayloadView(context)).toEqual({
+      reason: "heartbeat_timer",
+      executionContinuation: null,
+    });
+    expect(
+      normalizePaperclipWakePayload(paperclipWakePayloadView(context))
+        ?.executionContinuation ?? null,
+    ).toBeNull();
+  });
+
+  it("returns the wake unchanged when neither copy exists", () => {
+    const wake = { reason: "heartbeat_timer" };
+    expect(paperclipWakePayloadView({ paperclipWake: wake })).toBe(wake);
+    expect(paperclipWakePayloadView({})).toEqual({});
+    expect(paperclipWakePayloadView(null)).toEqual({});
+  });
+});
+
+describe("omitWakePayloadStoredContinuation", () => {
+  const envelope = { version: 1, objective: "x" };
+
+  it("drops only the envelope key and keeps every other wake field", () => {
+    const payload = {
+      reason: "issue_assigned",
+      executionContinuation: envelope,
+      comments: [{ id: "c1" }],
+      issue: { id: "issue-1" },
+    };
+    const omitted = omitWakePayloadStoredContinuation(payload);
+    expect(omitted).toEqual({
+      reason: "issue_assigned",
+      comments: [{ id: "c1" }],
+      issue: { id: "issue-1" },
+    });
+    expect("executionContinuation" in omitted).toBe(false);
+    expect("executionContinuation" in payload).toBe(true);
+  });
+
+  it("passes through payloads without the envelope key", () => {
+    const payload = { reason: "issue_assigned" };
+    expect(omitWakePayloadStoredContinuation(payload)).toEqual(payload);
+  });
+
+  it("tolerates non-object payloads", () => {
+    expect(omitWakePayloadStoredContinuation(null)).toEqual({});
+    expect(omitWakePayloadStoredContinuation(undefined)).toEqual({});
+  });
+});
+
+describe("NFM-6233 deduped wake snapshot render parity", () => {
+  const envelope = {
+    version: 1,
+    objective: "Monitor the disk band",
+    trigger: { reason: "heartbeat_timer", interactionId: null, sourceRunId: null },
+    messages: [
+      {
+        id: "c1",
+        authorType: "user",
+        authorId: "user-1",
+        body: "keep watching",
+        createdAt: "2026-12-20T00:00:00.000Z",
+        updatedAt: "2026-12-20T00:00:00.000Z",
+        deleted: false,
+      },
+    ],
+    humanResponses: [],
+    interactionOutcomes: [],
+    completedWork: "prior battery green",
+    completedActions: [],
+    unresolvedInteractionIds: [],
+    resumeDelta: {
+      baseRunId: "run-1",
+      messages: [
+        {
+          id: "c1",
+          authorType: "user",
+          authorId: "user-1",
+          body: "keep watching",
+          createdAt: "2026-12-20T00:00:00.000Z",
+          updatedAt: "2026-12-20T00:00:00.000Z",
+          deleted: false,
+        },
+      ],
+    },
+    coverage: { kind: "full_task_history", throughCommentId: "c1", summaryThroughCommentId: null },
+  };
+
+  it("renders the continuation section identically for legacy and deduped snapshots", () => {
+    const legacyContext = {
+      paperclipTaskMarkdownAssignment: "# Task\nMonitor.",
+      paperclipWake: { reason: "issue_assigned", executionContinuation: envelope },
+      executionContinuation: envelope,
+    };
+    const dedupedContext = {
+      paperclipTaskMarkdownAssignment: "# Task\nMonitor.",
+      paperclipWake: omitWakePayloadStoredContinuation({
+        reason: "issue_assigned",
+        executionContinuation: envelope,
+      }),
+      executionContinuation: envelope,
+    };
+    const legacy = selectPaperclipPromptSections(legacyContext, { resumedSession: false });
+    const deduped = selectPaperclipPromptSections(dedupedContext, { resumedSession: false });
+    expect(deduped.wakePrompt).toBe(legacy.wakePrompt);
+    expect(deduped.wakePrompt).toContain("Monitor the disk band");
+    expect(deduped.wakePrompt.length).toBeGreaterThan(0);
+  });
+
+  it("renders identically when the envelope is null on both shapes", () => {
+    const legacyContext = {
+      paperclipWake: { reason: "heartbeat_timer", executionContinuation: null },
+      executionContinuation: null,
+    };
+    const dedupedContext = {
+      paperclipWake: { reason: "heartbeat_timer" },
+      executionContinuation: null,
+    };
+    const legacy = selectPaperclipPromptSections(legacyContext, { resumedSession: false });
+    const deduped = selectPaperclipPromptSections(dedupedContext, { resumedSession: false });
+    expect(deduped.wakePrompt).toBe(legacy.wakePrompt);
   });
 });
