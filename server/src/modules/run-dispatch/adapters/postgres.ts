@@ -46,6 +46,7 @@ import type {
 import {
   MAX_TURN_CONTINUATION_RETRY_REASON,
   allowsIssueInteractionWake,
+  allowsInteractionPendingWake,
   deriveCommentId,
   isNonAssigneeWorkspaceBusyRetry,
   isResolvedInteractionContinuationWakeContext,
@@ -529,10 +530,11 @@ export function createPostgresRunDispatchAdapter(
     );
 
     const wakeCommentId = deriveCommentId(context);
-    const isInteractionWake = allowsIssueInteractionWake(
-      context,
-      ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS,
-    );
+    const isInteractionWake =
+      allowsIssueInteractionWake(
+        context,
+        ISSUE_TREE_CONTROL_INTERACTION_WAKE_REASONS,
+      ) || allowsInteractionPendingWake(context);
     const resumeIntent = context.resumeIntent === true || context.followUpRequested === true;
     const wakeReason = readNonEmptyString(context.wakeReason);
     const retryReason =

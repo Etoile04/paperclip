@@ -90,6 +90,25 @@ export function allowsIssueInteractionWake(
   return Boolean(deriveCommentId(contextSnapshot));
 }
 
+/**
+ * Wakes created by the interaction service (`source: issue.interaction.created`)
+ * carry `wakeReason: "interaction_pending"` and the pending interaction's id —
+ * not a comment id, so the comment-driven exemption in
+ * {@link allowsIssueInteractionWake} never matches them. Without this branch,
+ * the run-completion staleness gate classifies a non-assignee addressee wake
+ * as "reassigned" the moment the creating run finalizes (its execution-state
+ * bookkeeping reads as an ownership change), silently orphaning formal
+ * review/confirmation deliveries (observed 2026-12-20: three consecutive
+ * request_confirmation wakes skipped, NFM-6232).
+ */
+export function allowsInteractionPendingWake(
+  contextSnapshot: Record<string, unknown> | null | undefined,
+): boolean {
+  const wakeReason = readNonEmptyString(contextSnapshot?.wakeReason);
+  if (wakeReason !== "interaction_pending") return false;
+  return Boolean(readNonEmptyString(contextSnapshot?.interactionId));
+}
+
 export function isResolvedInteractionContinuationWakeContext(contextSnapshot: unknown): boolean {
   const context = parseObject(contextSnapshot);
   const interactionId = readNonEmptyString(context.interactionId);
