@@ -4,6 +4,7 @@ import {
   WAKE_HISTORY_DIGEST_BUDGET_BYTES,
   WAKE_HISTORY_EXCERPT_CHARS,
   WAKE_HISTORY_METADATA_ESTIMATE_CHARS,
+  WAKE_HISTORY_TAIL_BOUNDED_MESSAGES,
   WAKE_HISTORY_TAIL_BUDGET_BYTES,
   WAKE_HISTORY_TAIL_FLOOR,
   WAKE_HISTORY_TRIGGER_BYTES,
@@ -12,6 +13,7 @@ import {
   resolveWakeHistoryConfig,
   selectWakeHistoryTailIds,
   shouldSummarizeWakeHistory,
+  shouldTailBoundWakeHistory,
 } from "./wake-history-budget.js";
 
 type WakeMessage = ExecutionContinuationEnvelope["messages"][number];
@@ -41,6 +43,7 @@ describe("resolveWakeHistoryConfig", () => {
       tailFloorMessages: WAKE_HISTORY_TAIL_FLOOR,
       digestBudgetBytes: WAKE_HISTORY_DIGEST_BUDGET_BYTES,
       excerptChars: WAKE_HISTORY_EXCERPT_CHARS,
+      tailBoundedMessages: WAKE_HISTORY_TAIL_BOUNDED_MESSAGES,
     });
     expect(WAKE_HISTORY_TRIGGER_COMMENTS).toBe(100);
     expect(WAKE_HISTORY_TRIGGER_BYTES).toBe(524_288);
@@ -49,6 +52,21 @@ describe("resolveWakeHistoryConfig", () => {
     expect(WAKE_HISTORY_DIGEST_BUDGET_BYTES).toBe(131_072);
     expect(WAKE_HISTORY_EXCERPT_CHARS).toBe(220);
     expect(WAKE_HISTORY_METADATA_ESTIMATE_CHARS).toBe(200);
+    expect(WAKE_HISTORY_TAIL_BOUNDED_MESSAGES).toBe(24);
+  });
+
+  it("reads the tail_bounded agent-message cap from the environment", () => {
+    expect(
+      resolveWakeHistoryConfig({
+        PAPERCLIP_WAKE_HISTORY_TAIL_MESSAGES: "12",
+      }),
+    ).toMatchObject({ tailBoundedMessages: 12 });
+    expect(
+      resolveWakeHistoryConfig({ PAPERCLIP_WAKE_HISTORY_TAIL_MESSAGES: "abc" }),
+    ).toMatchObject({ tailBoundedMessages: 24 });
+    expect(
+      resolveWakeHistoryConfig({ PAPERCLIP_WAKE_HISTORY_TAIL_MESSAGES: "0" }),
+    ).toMatchObject({ tailBoundedMessages: 24 });
   });
 
   it("reads numeric trigger overrides from the environment", () => {
@@ -137,6 +155,34 @@ describe("shouldSummarizeWakeHistory", () => {
   });
 });
 
+describe("shouldTailBoundWakeHistory", () => {
+  it("stays full at exactly the tail cap and bounds past it", () => {
+    const config = resolveWakeHistoryConfig({});
+    expect(
+      shouldTailBoundWakeHistory(
+        Array.from({ length: WAKE_HISTORY_TAIL_BOUNDED_MESSAGES }, () => commentRow("x")),
+        config,
+      ),
+    ).toBe(false);
+    expect(
+      shouldTailBoundWakeHistory(
+        Array.from({ length: WAKE_HISTORY_TAIL_BOUNDED_MESSAGES + 1 }, () => commentRow("x")),
+        config,
+      ),
+    ).toBe(true);
+  });
+
+  it("never tail-bounds when the kill switch disabled the feature", () => {
+    const config = { ...resolveWakeHistoryConfig({}), enabled: false };
+    expect(
+      shouldTailBoundWakeHistory(
+        Array.from({ length: 1000 }, () => commentRow("x")),
+        config,
+      ),
+    ).toBe(false);
+  });
+});
+
 describe("selectWakeHistoryTailIds", () => {
   it("keeps every user-authored message verbatim regardless of budget", () => {
     const config = resolveWakeHistoryConfig({});
@@ -220,6 +266,79 @@ describe("selectWakeHistoryTailIds", () => {
     );
     const tail = selectWakeHistoryTailIds(filler, config);
     expect(tail.size).toBe(5);
+  });
+
+  it("caps the newest agent messages at the tail_bounded count", () => {
+    const config = resolveWakeHistoryConfig({});
+    const filler = Array.from({ length: 40 }, (_, index) =>
+      message({
+        id: `agent-${index}`,
+        body: "a".repeat(500),
+        createdAt: new Date(Date.UTC(2026, 11, 12, 7, 0, index)).toISOString(),
+      }),
+    );
+    const tail = selectWakeHistoryTailIds(
+      filler,
+      config,
+      WAKE_HISTORY_TAIL_BOUNDED_MESSAGES,
+    );
+    expect(tail.size).toBe(WAKE_HISTORY_TAIL_BOUNDED_MESSAGES);
+    const newest = filler.slice(-WAKE_HISTORY_TAIL_BOUNDED_MESSAGES).map((m) => m.id);
+    for (const id of newest) expect(tail.has(id)).toBe(true);
+    expect(tail.has(filler[0]!.id)).toBe(false);
+    expect(tail.has(filler[filler.length - WAKE_HISTORY_TAIL_BOUNDED_MESSAGES - 1]!.id)).toBe(
+      false,
+    );
+  });
+
+  it("keeps user-authored messages verbatim past the tail_bounded count", () => {
+    const config = resolveWakeHistoryConfig({});
+    const users = Array.from({ length: 3 }, (_, index) =>
+      message({
+        id: `user-${index}`,
+        authorType: "user",
+        authorId: "local-board",
+        body: "directive",
+        createdAt: new Date(Date.UTC(2026, 11, 12, 8, 0, index)).toISOString(),
+      }),
+    );
+    const filler = Array.from({ length: 40 }, (_, index) =>
+      message({
+        id: `agent-${index}`,
+        body: "a".repeat(500),
+        createdAt: new Date(Date.UTC(2026, 11, 12, 9, 0, index)).toISOString(),
+      }),
+    );
+    const tail = selectWakeHistoryTailIds(
+      [...users, ...filler],
+      config,
+      WAKE_HISTORY_TAIL_BOUNDED_MESSAGES,
+    );
+    expect(tail.size).toBe(WAKE_HISTORY_TAIL_BOUNDED_MESSAGES + users.length);
+    for (const m of users) expect(tail.has(m.id)).toBe(true);
+    for (const id of filler.slice(-WAKE_HISTORY_TAIL_BOUNDED_MESSAGES).map((m) => m.id)) {
+      expect(tail.has(id)).toBe(true);
+    }
+    expect(tail.has(filler[0]!.id)).toBe(false);
+  });
+
+  it("keeps the byte-budget floor binding under the tail_bounded count", () => {
+    const config = resolveWakeHistoryConfig({});
+    const filler = Array.from({ length: 40 }, (_, index) =>
+      message({
+        id: `agent-${index}`,
+        body: "a".repeat(20_000),
+        createdAt: new Date(Date.UTC(2026, 11, 12, 10, 0, index)).toISOString(),
+      }),
+    );
+    const tail = selectWakeHistoryTailIds(
+      filler,
+      config,
+      WAKE_HISTORY_TAIL_BOUNDED_MESSAGES,
+    );
+    // Each 20 KB message blows the 256 KB budget past the floor, so the
+    // byte budget binds before the count cap is reached.
+    expect(tail.size).toBe(WAKE_HISTORY_TAIL_FLOOR);
   });
 });
 

@@ -10,7 +10,7 @@ import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
  * recent tail plus a deterministic digest of the older comments instead.
  *
  * Budgets:
- * - trigger: >100 comments OR >512 KB estimated history bytes
+ * - summarize trigger: >100 comments OR >512 KB estimated history bytes
  *   (`PAPERCLIP_WAKE_HISTORY_TRIGGER_COMMENTS` / `_BYTES` override; the
  *   estimate is `body.length + WAKE_HISTORY_METADATA_ESTIMATE_CHARS`).
  * - verbatim tail: every user-authored comment, plus the newest agent/system
@@ -19,8 +19,16 @@ import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
  *   excerpt, bounded to 128 KB measured serialized size; the oldest entries
  *   drop their excerpt once the budget is spent.
  *
+ * Below the summarize trigger the envelope still bounds the verbatim tail by
+ * message count (NFM-6234): past 24 agent/system comments the coverage kind
+ * becomes `tail_bounded` with the same digest semantics
+ * (`PAPERCLIP_WAKE_HISTORY_TAIL_MESSAGES` override). User-authored comments
+ * stay verbatim in every mode — they carry objective/authority and the
+ * delivered-knowledge gate reads them.
+ *
  * `PAPERCLIP_WAKE_HISTORY_SUMMARIZATION=off` is the kill switch and restores
- * the exact pre-NFM-6174 full-history envelope.
+ * the exact pre-NFM-6174 full-history envelope (no summarization and no
+ * tail bounding).
  */
 
 export const WAKE_HISTORY_TRIGGER_COMMENTS = 100;
@@ -31,6 +39,8 @@ export const WAKE_HISTORY_DIGEST_BUDGET_BYTES = 131_072;
 export const WAKE_HISTORY_EXCERPT_CHARS = 220;
 /** Fixed per-comment metadata allowance used by the trigger-size estimate. */
 export const WAKE_HISTORY_METADATA_ESTIMATE_CHARS = 200;
+/** NFM-6234: agent/system messages kept verbatim below the summarize trigger. */
+export const WAKE_HISTORY_TAIL_BOUNDED_MESSAGES = 24;
 
 const KILL_SWITCH_OFF = "off";
 const DELETED_EXCERPT = "[deleted]";
@@ -43,6 +53,7 @@ export interface WakeHistoryBudgetConfig {
   tailFloorMessages: number;
   digestBudgetBytes: number;
   excerptChars: number;
+  tailBoundedMessages: number;
 }
 
 export type WakeHistoryMessage = ExecutionContinuationEnvelope["messages"][number];
@@ -72,6 +83,10 @@ export function resolveWakeHistoryConfig(
     tailFloorMessages: WAKE_HISTORY_TAIL_FLOOR,
     digestBudgetBytes: WAKE_HISTORY_DIGEST_BUDGET_BYTES,
     excerptChars: WAKE_HISTORY_EXCERPT_CHARS,
+    tailBoundedMessages: positiveInt(
+      env.PAPERCLIP_WAKE_HISTORY_TAIL_MESSAGES,
+      WAKE_HISTORY_TAIL_BOUNDED_MESSAGES,
+    ),
   };
 }
 
@@ -91,6 +106,21 @@ export function shouldSummarizeWakeHistory(
   return estimatedBytes > config.triggerBytes;
 }
 
+/**
+ * Tail-bounding (NFM-6234): below the summarize trigger, a thread past
+ * `tailBoundedMessages` comments still keeps a verbatim tail plus a digest
+ * instead of the full history. Callers compose this with
+ * `!shouldSummarizeWakeHistory` — summarization owns the envelope when its
+ * trigger fires.
+ */
+export function shouldTailBoundWakeHistory(
+  rows: Array<{ body: string }>,
+  config: WakeHistoryBudgetConfig,
+): boolean {
+  if (!config.enabled) return false;
+  return rows.length > config.tailBoundedMessages;
+}
+
 /** Run-authored Local CLI comments retain user attribution but are not human authority. */
 export const isUserAuthoredMessage = (message: WakeHistoryMessage): boolean =>
   message.authorType === "user" && !message.createdByRunId;
@@ -100,11 +130,14 @@ const serializedLength = (value: unknown): number => JSON.stringify(value).lengt
 /**
  * Ids of the verbatim tail: every user-authored message, plus the newest
  * agent/system messages while their measured serialized size fits the tail
- * budget — always at least `tailFloorMessages` of them.
+ * budget — always at least `tailFloorMessages` of them. `agentMessageCap`
+ * (NFM-6234 tail_bounded mode) additionally bounds the agent/system tail by
+ * message count; the byte budget still binds first when it is tighter.
  */
 export function selectWakeHistoryTailIds(
   messages: WakeHistoryMessage[],
   config: WakeHistoryBudgetConfig,
+  agentMessageCap?: number,
 ): Set<string> {
   const tail = new Set<string>();
   const agentMessages: WakeHistoryMessage[] = [];
@@ -117,6 +150,7 @@ export function selectWakeHistoryTailIds(
   for (let index = agentMessages.length - 1; index >= 0; index -= 1) {
     const message = agentMessages[index]!;
     const cost = serializedLength(message);
+    if (agentMessageCap !== undefined && included >= agentMessageCap) break;
     if (included >= config.tailFloorMessages && spent + cost > config.tailBudgetBytes)
       break;
     tail.add(message.id);

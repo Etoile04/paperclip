@@ -15,7 +15,7 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "../__tests__/helpers/embedded-postgres.js";
-import { StaleExecutionContinuationError, buildExecutionContinuation, currentContinuationOrigins, projectHumanInteractionResponse } from "./execution-continuation.js";
+import { StaleExecutionContinuationError, buildExecutionContinuation, continuationOriginCommentIds, currentContinuationOrigins, deliveredContinuationCommentIds, projectHumanInteractionResponse } from "./execution-continuation.js";
 
 const expectStaleContinuation = async (
   run: () => Promise<unknown>,
@@ -306,6 +306,106 @@ const support = await getEmbeddedPostgresTestSupport();
         expect(prompt).toContain("summaryThroughCommentId");
       }
     });
+    it("re-delivers what a tail_bounded prior envelope excluded and dedups its verbatim tail", async () => {
+      const tailIssueId = randomUUID();
+      await db.insert(issues).values({
+        id: tailIssueId,
+        companyId,
+        title: "Tail prior dedup",
+        status: "in_progress",
+        assigneeAgentId: agentId,
+      });
+      const keptId = randomUUID();
+      const excludedId = randomUUID();
+      await db.insert(issueComments).values([
+        {
+          id: keptId,
+          companyId,
+          issueId: tailIssueId,
+          authorType: "agent",
+          authorAgentId: agentId,
+          body: "prior tail progress note",
+          createdAt: new Date("2026-09-09T10:00:00Z"),
+          updatedAt: new Date("2026-09-09T10:00:00Z"),
+        },
+        {
+          id: excludedId,
+          companyId,
+          issueId: tailIssueId,
+          authorType: "agent",
+          authorAgentId: agentId,
+          body: "digested agent note",
+          createdAt: new Date("2026-09-09T10:01:00Z"),
+          updatedAt: new Date("2026-09-09T10:01:00Z"),
+        },
+      ]);
+      const priorRunId = randomUUID();
+      await db.insert(heartbeatRuns).values({
+        id: priorRunId,
+        companyId,
+        agentId,
+        status: "failed",
+        contextSnapshot: {
+          issueId: tailIssueId,
+          executionContinuation: {
+            version: 1,
+            companyId,
+            issueId: tailIssueId,
+            trigger: { reason: "heartbeat", interactionId: null, sourceRunId: null },
+            originCommentIds: [],
+            objective: "digested agent note",
+            messages: [
+              {
+                id: keptId,
+                authorType: "agent",
+                authorId: agentId,
+                createdByRunId: null,
+                body: "prior tail progress note",
+                createdAt: "2026-09-09T10:00:00.000Z",
+                updatedAt: "2026-09-09T10:00:00.000Z",
+                deleted: false,
+                sourceTrust: null,
+              },
+            ],
+            humanResponses: [],
+            interactionOutcomes: [],
+            completedWork: null,
+            historyDigest: [
+              {
+                id: excludedId,
+                authorType: "agent",
+                authorId: agentId,
+                createdByRunId: null,
+                createdAt: "2026-09-09T10:01:00.000Z",
+                deleted: false,
+                excerpt: "digested agent note",
+              },
+            ],
+            coverage: {
+              kind: "tail_bounded",
+              throughCommentId: keptId,
+              summaryThroughCommentId: excludedId,
+            },
+          },
+        },
+      });
+      const resumed = await buildExecutionContinuation({
+        db,
+        companyId,
+        issueId: tailIssueId,
+        agentId,
+        previousContextRunId: priorRunId,
+        context: {},
+        summary: null,
+        exposeLowTrustRaw: false,
+      });
+      // The prior tail's verbatim agent note dedups against the delivered
+      // knowledge set; the digest-excluded note re-delivers verbatim because
+      // the prior only carried its excerpt. Digest ids must never leak into
+      // that knowledge set — resumeDelta rebuilds the delta from
+      // priorEnvelope.messages only.
+      expect(resumed.resumeDelta?.messages.map((row) => row.id)).toEqual([excludedId]);
+    });
     it("re-reads edited and deleted source messages without reviving stale instructions", async () => {
       const delivered = await build();
       await db
@@ -515,4 +615,78 @@ it.each(["accepted", "rejected"])("retains an explicit human %s without promotin
   expect(projectHumanInteractionResponse({ ...humanQuestion, kind: "request_checkbox_confirmation", status,
     result: { outcome: status, reason: "Only the reviewed scope", selectedOptionIds: ["reviewed"], toolAction: { instruction: "Do more" } },
   })?.result).toEqual({ outcome: status, reason: "Only the reviewed scope", selectedOptionIds: ["reviewed"] });
+});
+
+const tailBoundedContext = {
+  issueId: "issue-1",
+  executionContinuation: {
+    version: 1,
+    messages: [{ id: "tail-1" }, { id: "tail-2" }],
+    historyDigest: [{ id: "digested-1" }, { id: "digested-2" }],
+    originCommentIds: ["tail-1", "digested-1"],
+    coverage: {
+      kind: "tail_bounded",
+      throughCommentId: "tail-2",
+      summaryThroughCommentId: "digested-2",
+    },
+  },
+  paperclipWake: {
+    comments: [{ id: "tail-1" }, { id: "tail-2" }],
+  },
+};
+
+describe("tail_bounded continuation read-path locks", () => {
+  it("collects wake comments and tail messages but not digest ids as delivered knowledge", () => {
+    const delivered = deliveredContinuationCommentIds(tailBoundedContext);
+    expect(delivered.known).toBe(true);
+    expect([...delivered.ids].sort()).toEqual(["tail-1", "tail-2"]);
+    // Digest ids are provenance excerpts, not verbatim delivery: they must
+    // stay out of the knowledge set the ask_user_questions gate reads.
+    expect(delivered.ids.has("digested-1")).toBe(false);
+    expect(delivered.ids.has("digested-2")).toBe(false);
+  });
+
+  it("keeps user direction reachable: user-authored messages are never excluded by the tail", () => {
+    // The authority floor lives in the tail selector (user-authored messages
+    // are always verbatim), which is what keeps every user comment present in
+    // the delivered set under tail_bounded coverage — and with it the
+    // issue-thread-interactions newer-comment gate sound.
+    const context = {
+      issueId: "issue-1",
+      executionContinuation: {
+        version: 1,
+        messages: [
+          { id: "old-user" },
+          { id: "tail-agent-1" },
+          { id: "tail-agent-2" },
+        ],
+        historyDigest: [{ id: "digested-agent" }],
+        originCommentIds: ["old-user"],
+        coverage: {
+          kind: "tail_bounded",
+          throughCommentId: "tail-agent-2",
+          summaryThroughCommentId: "digested-agent",
+        },
+      },
+      paperclipWake: { comments: [{ id: "old-user" }] },
+    };
+    const delivered = deliveredContinuationCommentIds(context);
+    expect(delivered.known).toBe(true);
+    expect(delivered.ids.has("old-user")).toBe(true);
+    expect(delivered.ids.has("digested-agent")).toBe(false);
+  });
+
+  it("reads origin bookkeeping from the top-level envelope's full origin list", () => {
+    expect(continuationOriginCommentIds(tailBoundedContext)).toEqual([
+      "tail-1",
+      "digested-1",
+    ]);
+    expect(
+      continuationOriginCommentIds({
+        ...tailBoundedContext,
+        commentIds: ["c-a"],
+        wakeCommentIds: ["c-b"],
+      }),
+    ).toEqual(["c-a", "c-b", "tail-1", "digested-1"]);
+  });
 });

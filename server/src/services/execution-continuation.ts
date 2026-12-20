@@ -22,6 +22,7 @@ import {
   resolveWakeHistoryConfig,
   selectWakeHistoryTailIds,
   shouldSummarizeWakeHistory,
+  shouldTailBoundWakeHistory,
 } from "./wake-history-budget.js";
 
 export class StaleExecutionContinuationError extends Error {
@@ -273,22 +274,38 @@ export async function buildExecutionContinuation(input: {
   };
   const wakeHistoryConfig = resolveWakeHistoryConfig();
   const summarizeHistory = shouldSummarizeWakeHistory(rows, wakeHistoryConfig);
+  const tailBoundCandidate =
+    !summarizeHistory && shouldTailBoundWakeHistory(rows, wakeHistoryConfig);
   const mappedMessages = rows.map(toMessage);
   const tailIds = summarizeHistory
     ? selectWakeHistoryTailIds(mappedMessages, wakeHistoryConfig)
-    : null;
+    : tailBoundCandidate
+      ? selectWakeHistoryTailIds(
+          mappedMessages,
+          wakeHistoryConfig,
+          wakeHistoryConfig.tailBoundedMessages,
+        )
+      : null;
   const messages = tailIds
     ? mappedMessages.filter((message) => tailIds.has(message.id))
     : mappedMessages;
   const digestRows = tailIds
     ? mappedMessages.filter((message) => !tailIds.has(message.id))
     : [];
-  const historyDigest = tailIds
+  // All-user threads past the cap exclude nothing — stay on the truthful
+  // full-history coverage instead of a tail_bounded label with an empty
+  // digest.
+  const tailBoundedHistory = tailBoundCandidate && digestRows.length > 0;
+  const historyDigest = digestRows.length
     ? buildWakeHistoryDigest(digestRows, wakeHistoryConfig)
     : undefined;
   logger.info(
     {
-      mode: summarizeHistory ? "summarized" : "full",
+      mode: summarizeHistory
+        ? "summarized"
+        : tailBoundedHistory
+          ? "tail_bounded"
+          : "full",
       commentCount: rows.length,
       messagesBytes: JSON.stringify(messages).length,
       digestBytes: historyDigest ? JSON.stringify(historyDigest).length : 0,
@@ -496,11 +513,16 @@ export async function buildExecutionContinuation(input: {
       .map((row) => row.id),
     ...(historyDigest ? { historyDigest } : {}),
     coverage: {
-      kind: summarizeHistory ? "summarized_history" : "full_task_history",
+      kind: summarizeHistory
+        ? "summarized_history"
+        : tailBoundedHistory
+          ? "tail_bounded"
+          : "full_task_history",
       throughCommentId: messages.at(-1)?.id ?? null,
-      summaryThroughCommentId: summarizeHistory
-        ? (digestRows.at(-1)?.id ?? null)
-        : null,
+      summaryThroughCommentId:
+        summarizeHistory || tailBoundedHistory
+          ? (digestRows.at(-1)?.id ?? null)
+          : null,
     },
   };
 }

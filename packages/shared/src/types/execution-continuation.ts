@@ -77,12 +77,23 @@ export interface ExecutionContinuationEnvelope {
   unresolvedInteractionIds: string[];
   /**
    * Deterministic digest of every comment excluded from the verbatim `messages`
-   * tail. Ordered oldest to newest. Present only under summarized_history
-   * coverage; the tail budgets bound the serialized envelope size.
+   * tail. Ordered oldest to newest. Present under summarized_history and
+   * tail_bounded coverage; the tail budgets bound the serialized envelope size.
    */
   historyDigest?: ExecutionContinuationHistoryDigestEntry[];
   coverage: {
-    kind: "full_task_history" | "task_history_delta" | "summarized_history";
+    /**
+     * full_task_history: every comment verbatim. tail_bounded: verbatim tail
+     * capped by message count below the summarization trigger (NFM-6234).
+     * summarized_history: verbatim tail plus digest past the 6174 trigger
+     * budgets. task_history_delta: resume delta over an already-delivered
+     * snapshot.
+     */
+    kind:
+      | "full_task_history"
+      | "task_history_delta"
+      | "summarized_history"
+      | "tail_bounded";
     baseRunId?: string;
     throughCommentId: string | null;
     summaryThroughCommentId: string | null;
