@@ -25,6 +25,7 @@ import { paperclipChatFilePreparationDelivery } from "@paperclipai/adapter-utils
 import {
   isPaperclipExternalChatContractTurn,
   normalizePaperclipWakePayload,
+  paperclipWakePayloadView,
 } from "@paperclipai/adapter-utils/server-utils";
 import { runnerApiToolsEnabled } from "./runner-api-rollout.js";
 import { openRunnerApiWorkspaceFile } from "./runner-api-files.js";
@@ -1710,7 +1711,12 @@ export class PaperclipRunnerToolAuthority {
           operationId === REUSE_CHAT_ATTACHMENT_TOOL_NAME;
         const snapshot = record(context.run.contextSnapshot);
         const wake = snapshot.paperclipWake;
-        const normalized = normalizePaperclipWakePayload(wake);
+        // NFM-6233: deduped snapshots keep the envelope at the snapshot's top
+        // level, not inside the wake payload; normalize the delivered view so
+        // continuation-only wake payloads do not collapse to null here.
+        const normalized = normalizePaperclipWakePayload(
+          paperclipWakePayloadView(snapshot),
+        );
         let provider =
           normalized?.issue?.id === this.binding.issueId &&
           isPaperclipExternalChatContractTurn(wake)

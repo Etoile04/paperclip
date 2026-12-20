@@ -1,5 +1,8 @@
+import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import {
+  boundHeartbeatRunResultJsonPayload,
+  HEARTBEAT_RUN_RESULT_TRUNCATED_KEEP_CHARS,
   summarizeHeartbeatRunResultJson,
   summarizeRunErrorForModel,
   buildHeartbeatRunIssueComment,
@@ -1040,5 +1043,88 @@ describe("mergeHeartbeatRunResultJson", () => {
       summary: "adapter result",
       stdout: "raw stdout",
     });
+  });
+});
+
+// NFM-6233 — result_json.result full-text bound at the terminal persist choke
+// point. The full adjudication text (measured 510 kB on a monitoring-ticket
+// run) must not enter the DB: an oversized `result` string is stored as a
+// bounded prefix with a truncation marker, while `summary` and every other
+// field pass through unchanged.
+describe("boundHeartbeatRunResultJsonPayload", () => {
+  const giantText = (chars: number, seed = "result text ") =>
+    (seed.repeat(Math.ceil(chars / seed.length)) + seed).slice(0, chars);
+
+  it("returns null for a null payload", () => {
+    expect(boundHeartbeatRunResultJsonPayload(null)).toBeNull();
+  });
+
+  it("returns an empty object payload unchanged", () => {
+    expect(boundHeartbeatRunResultJsonPayload({})).toEqual({});
+  });
+
+  it("leaves a payload without a result string untouched", () => {
+    const payload = { summary: "short", stopReason: "completed" };
+    expect(boundHeartbeatRunResultJsonPayload(payload)).toEqual(payload);
+    expect(boundHeartbeatRunResultJsonPayload(payload)).not.toBe(payload);
+    expect(boundHeartbeatRunResultJsonPayload({ result: 42 })).toEqual({ result: 42 });
+  });
+
+  it("leaves a result at or under the 64 KiB threshold untouched", () => {
+    const payload = {
+      summary: "short summary",
+      result: giantText(64 * 1024),
+      stopReason: "completed",
+    };
+    const bounded = boundHeartbeatRunResultJsonPayload(payload);
+    expect(bounded).toEqual(payload);
+    expect(bounded).not.toBe(payload);
+    expect(bounded?.resultTruncated).toBeUndefined();
+  });
+
+  it("truncates an oversized result with a marker, size, and sha256 pointer", () => {
+    const full = giantText(510_000);
+    const payload = { summary: "battery adjudication", result: full, stopReason: "completed" };
+    const bounded = boundHeartbeatRunResultJsonPayload(payload);
+
+    const result = bounded?.result as string;
+    expect(result.length).toBeLessThanOrEqual(HEARTBEAT_RUN_RESULT_TRUNCATED_KEEP_CHARS);
+    expect(result).toBe(full.slice(0, HEARTBEAT_RUN_RESULT_TRUNCATED_KEEP_CHARS));
+    expect(bounded?.summary).toBe("battery adjudication");
+    expect(bounded?.stopReason).toBe("completed");
+    expect(bounded?.resultTruncated).toBe(true);
+    expect(bounded?.resultOriginalChars).toBe(full.length);
+    expect(bounded?.resultOriginalBytes).toBe(Buffer.byteLength(full, "utf8"));
+    expect(bounded?.resultSha256).toBe(
+      createHash("sha256").update(full, "utf8").digest("hex"),
+    );
+  });
+
+  it("is idempotent when applied to an already-bounded payload", () => {
+    const full = giantText(510_000);
+    const once = boundHeartbeatRunResultJsonPayload({ result: full, summary: "s" });
+    const twice = boundHeartbeatRunResultJsonPayload(once);
+    expect(twice).toEqual(once);
+    expect(twice?.resultTruncated).toBe(true);
+    expect((twice?.resultOriginalChars as number)).toBe(full.length);
+  });
+
+  it("does not mutate its input", () => {
+    const full = giantText(200_000);
+    const payload = { result: full };
+    boundHeartbeatRunResultJsonPayload(payload);
+    expect(payload.result).toBe(full);
+    expect(Object.keys(payload)).toEqual(["result"]);
+  });
+
+  it("keeps a multibyte result inside the byte threshold before truncating", () => {
+    // A CJK-heavy payload: char count under the char threshold but bytes over
+    // it must still be truncated, because the DB bound is bytes.
+    const multibyte = " adjudication" + "机密燃料数据".repeat(15_000);
+    const payload = { result: multibyte };
+    const bounded = boundHeartbeatRunResultJsonPayload(payload);
+    expect(bounded?.resultTruncated).toBe(true);
+    expect(Buffer.byteLength(bounded?.result as string, "utf8")).toBeLessThan(64 * 1024);
+    expect(bounded?.resultOriginalChars).toBe(multibyte.length);
   });
 });

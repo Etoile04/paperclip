@@ -65,7 +65,10 @@ import { executionFailureRetryCount, executionRetryAttemptCount, accountingForSc
 import { buildHeartbeatRunStatusLiveEventPayload } from "./heartbeat-run-status-payload.js";
 export { buildHeartbeatRunStatusLiveEventPayload } from "./heartbeat-run-status-payload.js";
 import { buildExecutionContinuation, StaleExecutionContinuationError } from "./execution-continuation.js";
-import { renderPaperclipWakePrompt } from "@paperclipai/adapter-utils/server-utils";
+import {
+  omitWakePayloadStoredContinuation,
+  renderPaperclipWakePrompt,
+} from "@paperclipai/adapter-utils/server-utils";
 import { PROJECT_REPOSITORIES_DIR, readGitWorkspaceSnapshot, disposeGitWorkspaceSnapshot } from "@paperclipai/adapter-utils/git-workspace-sync";
 import { isWorkspaceGitScanError, WorkspaceGitScanError, WORKSPACE_GIT_SCAN_ERROR_CODES } from "./workspace-git-operation-scheduler.js";
 import { captureDirectorySnapshot, disposeDirectorySnapshot, mergeDirectoryWithBaseline } from "@paperclipai/adapter-utils/workspace-restore-merge";
@@ -399,6 +402,7 @@ import {
   resolveManagedProjectWorkspaceDir,
 } from "../home-paths.js";
 import {
+  boundHeartbeatRunResultJsonPayload,
   buildHeartbeatRunIssueComment,
   CHAT_RUN_PRESENTATION_AUTHORIZATION_REASON,
   findHeartbeatRunCompletionComment,
@@ -22538,7 +22542,13 @@ export function heartbeatService(
           true,
       });
       if (paperclipWakePayload) {
-        context[PAPERCLIP_WAKE_PAYLOAD_KEY] = paperclipWakePayload;
+        // NFM-6233: the envelope built above is already stored at
+        // context.executionContinuation; keeping a second copy inside the wake
+        // payload doubled every run row's context_snapshot. Read paths that
+        // need it under the wake key re-inject the top-level copy through
+        // paperclipWakePayloadView.
+        context[PAPERCLIP_WAKE_PAYLOAD_KEY] =
+          omitWakePayloadStoredContinuation(paperclipWakePayload);
       } else {
         delete context[PAPERCLIP_WAKE_PAYLOAD_KEY];
       }
@@ -25555,6 +25565,7 @@ export function heartbeatService(
                     ].filter(Boolean).join("\n\n"),
                     initialCommunicationGuidance: nativeReviewRequest ? null : readNonEmptyString(context.paperclipTaskCommunicationGuidance),
                     wakePayload: context.paperclipWake,
+                    executionContinuation: executionContinuation ?? null,
                     turnContext: context.paperclipTurnContext,
                     resumedSession,
                     previousTurn: (() => {
@@ -27002,27 +27013,31 @@ export function heartbeatService(
               } as Record<string, unknown>)
             : null;
 
-        const persistedResultJson = cancellationResultJson(latestRun ?? run, outcome, mergeHeartbeatRunResultJson(
-          mergeRunStopMetadataForAgent(agent, outcome, {
-            resultJson: mergeAdapterRecoveryMetadata({
-              resultJson: {
-                ...(adapterResult.nativeFinalization || outcome === "cancelled"
-                  ? parseObject(latestRun?.resultJson)
-                  : {}),
-                ...parseObject(adapterResult.resultJson),
-                ...(adapterResult.executionRecovery
-                  ? { executionRecovery: adapterResult.executionRecovery }
-                  : {}),
-                configFreshness: configFreshnessResultMetadata,
-              },
-              errorFamily: adapterResult.errorFamily ?? null,
-              retryNotBefore: adapterResult.retryNotBefore ?? null,
+        // NFM-6233: bound the persisted payload last, after every merge, so the
+        // stored row — and the presentation decision resolved below from this
+        // same object — never carry an oversized `result` full text.
+        const persistedResultJson = boundHeartbeatRunResultJsonPayload(
+          cancellationResultJson(latestRun ?? run, outcome, mergeHeartbeatRunResultJson(
+            mergeRunStopMetadataForAgent(agent, outcome, {
+              resultJson: mergeAdapterRecoveryMetadata({
+                resultJson: {
+                  ...(adapterResult.nativeFinalization || outcome === "cancelled"
+                    ? parseObject(latestRun?.resultJson)
+                    : {}),
+                  ...parseObject(adapterResult.resultJson),
+                  ...(adapterResult.executionRecovery
+                    ? { executionRecovery: adapterResult.executionRecovery }
+                    : {}),
+                  configFreshness: configFreshnessResultMetadata,
+                },
+                errorFamily: adapterResult.errorFamily ?? null,
+                retryNotBefore: adapterResult.retryNotBefore ?? null,
+              }),
+              errorCode: runErrorCode,
+              errorMessage: runErrorMessage,
             }),
-            errorCode: runErrorCode,
-            errorMessage: runErrorMessage,
-          }),
-          adapterResult.summary ?? null,
-        ), runErrorCode, runErrorMessage);
+            adapterResult.summary ?? null,
+          ), runErrorCode, runErrorMessage));
 
         const finalRunPatch: Partial<typeof heartbeatRuns.$inferInsert> = {
           finishedAt: new Date(),

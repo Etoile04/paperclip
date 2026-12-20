@@ -550,6 +550,62 @@ describe("follow-up context size", () => {
 });
 
 
+// NFM-6233 — the persisted wake payload no longer carries the
+// executionContinuation copy; the envelope travels beside it and the delivered
+// view is rebuilt. Resume deltas must still flow through both shapes.
+describe("deduped wake snapshot continuation delivery", () => {
+  const message = (id: string, body: string) => ({
+    id, body, authorType: "user", authorId: "board", createdAt: "2026-09-17T00:00:00Z",
+    updatedAt: "2026-09-17T00:00:00Z", deleted: false, sourceTrust: null,
+  });
+  const newBody = "Actually, save the plan first.";
+  const continuation: ExecutionContinuationEnvelope = {
+    version: 1, companyId: "company", issueId: "issue", objective: "Welcome",
+    trigger: { reason: "issue_commented", interactionId: null, sourceRunId: null },
+    originCommentIds: ["new"], messages: [message("new", newBody)],
+    resumeDelta: { baseRunId: "previous-run", messages: [message("new", newBody)] },
+    humanResponses: [], interactionOutcomes: [], completedWork: null,
+    unresolvedInteractionIds: [],
+    coverage: { kind: "full_task_history", throughCommentId: "new", summaryThroughCommentId: null },
+  };
+  const base = {
+    companyId: "company", runId: "run", agentId: "agent",
+    issue: { id: "task", identifier: "PAP-1", title: "Brief", description: "Brief", workMode: "standard" },
+    taskPrompt: "Issue description:\nBrief",
+    workspace: { id: "workspace", cwd: "/workspace", repoUrl: null, repoRef: null, branchName: null },
+    normalizedSessionId: null,
+    completionContract: { id: "70000000-0000-4000-8000-000000000007", sha256: `sha256:${"a".repeat(64)}`, schemaVersion: "paperclip.run_result.v1", contract: { revision: "1", objective: "Deliver the requested work", criteria: [{ id: "output", requirement: "Deliver the requested work" }] } },
+    runtimeContext: nativeRuntimeContextFixture(),
+    resumedSession: true,
+    previousTurn: { runId: "previous-run", task: { title: "Brief", description: "Brief" } },
+  };
+
+  it("builds the continuation prompt when the wake payload is deduped and the envelope rides beside it", () => {
+    const input = buildNativeExecutionInput({
+      ...base,
+      wakePayload: { reason: "issue_commented" },
+      executionContinuation: continuation,
+    });
+    expect(JSON.stringify(input)).toContain(newBody);
+  });
+
+  it("still builds the continuation prompt for legacy snapshots that carry the envelope in the wake", () => {
+    const input = buildNativeExecutionInput({
+      ...base,
+      wakePayload: { reason: "issue_commented", executionContinuation: continuation },
+    });
+    expect(JSON.stringify(input)).toContain(newBody);
+  });
+
+  it("delivers no delta when neither copy is available (fresh bootstrap instead)", () => {
+    const input = buildNativeExecutionInput({
+      ...base,
+      wakePayload: { reason: "issue_commented" },
+    });
+    expect(JSON.stringify(input)).not.toContain(newBody);
+  });
+});
+
 describe("native completion references", () => {
   const source = nativeCompletionSource("description", "task", "Repeat. Repeat.");
   const args: Parameters<typeof buildNativeExecutionInput>[0] = {

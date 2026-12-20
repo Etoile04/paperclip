@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type {
   RunPresentationDecision,
   RunPresentationSource,
@@ -6,6 +7,13 @@ import type {
 export const HEARTBEAT_RUN_RESULT_SUMMARY_MAX_CHARS = 500;
 export const HEARTBEAT_RUN_RESULT_OUTPUT_MAX_CHARS = 4_096;
 export const HEARTBEAT_RUN_SAFE_RESULT_JSON_MAX_BYTES = 64 * 1024;
+/**
+ * Prefix length kept when an oversized `result` string is bound at the
+ * terminal persist choke point (NFM-6233). The full text never enters the DB;
+ * the marker fields (`resultTruncated`, `resultOriginalChars`,
+ * `resultOriginalBytes`, `resultSha256`) preserve the original's identity.
+ */
+export const HEARTBEAT_RUN_RESULT_TRUNCATED_KEEP_CHARS = 8_192;
 
 export const TERMINAL_SESSION_FAILURE_CATEGORIES = [
   "connection",
@@ -169,6 +177,39 @@ export function mergeHeartbeatRunResultJson(
   return {
     ...baseResult,
     summary: normalizedSummary,
+  };
+}
+
+/**
+ * NFM-6233 — adapters land the provider's full adjudication text under
+ * `result` (the raw Claude CLI JSON's `result` field spread into resultJson);
+ * on a monitoring-ticket run that text measured 510 kB while the
+ * board-facing `summary` stayed at 3.4 kB. Bound the stored text at the
+ * terminal persist choke point: an oversized `result` keeps only a bounded
+ * prefix plus a truncation marker and a sha256 pointer, so the full text
+ * never enters the DB. Presentation stays idempotent: the resolver prefers
+ * `summary`, and callers persist the presentation decision from this same
+ * bounded object they resolved against.
+ */
+export function boundHeartbeatRunResultJsonPayload(
+  resultJson: Record<string, unknown> | null | undefined,
+): Record<string, unknown> | null {
+  if (!resultJson || typeof resultJson !== "object" || Array.isArray(resultJson)) {
+    return null;
+  }
+  const result = resultJson.result;
+  if (typeof result !== "string") return { ...resultJson };
+  const originalBytes = Buffer.byteLength(result, "utf8");
+  if (originalBytes <= HEARTBEAT_RUN_SAFE_RESULT_JSON_MAX_BYTES) {
+    return { ...resultJson };
+  }
+  return {
+    ...resultJson,
+    result: result.slice(0, HEARTBEAT_RUN_RESULT_TRUNCATED_KEEP_CHARS),
+    resultTruncated: true,
+    resultOriginalChars: result.length,
+    resultOriginalBytes: originalBytes,
+    resultSha256: createHash("sha256").update(result, "utf8").digest("hex"),
   };
 }
 
