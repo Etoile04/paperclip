@@ -64,7 +64,9 @@ function createFakeDb(args: {
             }
             if ("updatedAt" in values) {
               issueTouches.push(values);
-              return Promise.resolve(undefined);
+              return {
+                returning: async () => [{ companyId: interactionRow.companyId }],
+              };
             }
             throw new Error(`Unexpected update target: ${String(table)}`);
           },
