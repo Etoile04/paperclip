@@ -22,6 +22,7 @@ import {
   inArray,
   isNotNull,
   isNull,
+  lt,
   ne,
   not,
   notExists,
@@ -1350,6 +1351,15 @@ export function recoveryService(
     settleExplicitContinuationRetry?: (run: typeof heartbeatRuns.$inferSelect) => Promise<void>;
     liveRunExecutions?: Readonly<{ has(id: string): boolean }>;
     beforeOrphanedRunTerminalWrite?: (runId: string) => Promise<void>;
+    /**
+     * NFM-6244: the current engine boot timestamp. A queued run created
+     * before it has survived a boot without ever being dispatched — durable
+     * death evidence for the queued-run backstop in the stale-lock sweep.
+     * Absent or null disables that authority (fail closed), so request-scoped
+     * recovery instances without a boot reference never terminalize queued
+     * runs.
+     */
+    processBootAt?: Date | null;
     /**
      * Whether a failed or interrupted run has consumed every bounded
      * transient retry, so `scheduleRecoveryRetry` can no longer produce a
@@ -9025,14 +9035,141 @@ async function retireObsoleteLivenessRecoveryIssues(findings: IssueLivenessFindi
     return { terminalized: true, status: updated.status };
   }
 
+  // NFM-6244 queued-run backstop. A run can die in "queued" — armed but never
+  // dispatched, for example when an engine outage stops the process between
+  // the arming write and the dispatch. Every reap path keys on a "running" or
+  // terminal row, so a queued zombie holding an issue lock column blocks that
+  // issue forever, and an engine restart does not clear it (the startup reap
+  // uses the same criteria). Durable death evidence for a queued run: it
+  // never started, recorded no process or controller boot, and no pending
+  // wake entry can still dispatch it (NFM-5747 exactly-once). The pre-boot
+  // age requirement bounds the authority to runs that survived a boot without
+  // ever being dispatched; a queued run created after boot is a fresh queue
+  // entry the dispatcher may still claim. Like the running-run backstop
+  // above, it only acts on runs the sweep reached through an issue lock
+  // column — never on a global scan of queued runs.
+  async function terminalizeOrphanedQueuedRun(
+    run: typeof heartbeatRuns.$inferSelect,
+  ): Promise<{ terminalized: boolean; status: string }> {
+    if (run.status !== "queued")
+      return { terminalized: false, status: run.status };
+    const processBootAt = deps.processBootAt ?? null;
+    // Fail closed: without a boot reference the pre-boot death evidence is
+    // unverifiable, so this authority must not fire.
+    if (!processBootAt) return { terminalized: false, status: run.status };
+    const hasDispatchEvidence =
+      run.startedAt !== null ||
+      run.processPid !== null ||
+      run.processGroupId !== null ||
+      run.controllerBootId !== null;
+    if (hasDispatchEvidence) return { terminalized: false, status: run.status };
+    if (!(run.createdAt < processBootAt))
+      return { terminalized: false, status: run.status };
+    // A pending wake row whose runId points at this run can still dispatch
+    // it. Check the same pending set the wake-queue recovery consults.
+    const pendingWake = await db
+      .select({ id: agentWakeupRequests.id })
+      .from(agentWakeupRequests)
+      .where(
+        and(
+          eq(agentWakeupRequests.runId, run.id),
+          inArray(agentWakeupRequests.status, [
+            "queued",
+            "claimed",
+            "deferred_issue_execution",
+          ]),
+        ),
+      )
+      .limit(1);
+    if (pendingWake.length > 0)
+      return { terminalized: false, status: run.status };
+
+    const message =
+      "run terminalized by recovery backstop: queued run predates the current engine boot and was never dispatched";
+    await deps.beforeOrphanedRunTerminalWrite?.(run.id);
+    const now = new Date();
+    // Compare-and-set the full death evidence: a dispatch that starts between
+    // the read above and this write records startedAt or a pid, and this
+    // write must lose to it.
+    const updated = await db
+      .update(heartbeatRuns)
+      .set({
+        status: "interrupted",
+        finishedAt: run.finishedAt ?? now,
+        error: run.error ?? message,
+        errorCode: run.errorCode ?? "orphaned_queued_run",
+        updatedAt: now,
+      })
+      .where(
+        and(
+          eq(heartbeatRuns.id, run.id),
+          eq(heartbeatRuns.status, "queued"),
+          isNull(heartbeatRuns.startedAt),
+          isNull(heartbeatRuns.processPid),
+          isNull(heartbeatRuns.processGroupId),
+          isNull(heartbeatRuns.controllerBootId),
+          lt(heartbeatRuns.createdAt, processBootAt),
+        ),
+      )
+      .returning()
+      .then((rows) => rows[0] ?? null);
+    if (!updated) {
+      // Another path dispatched or finalized the run between the read and
+      // this write. Keep that outcome authoritative.
+      const [current] = await db
+        .select({ status: heartbeatRuns.status })
+        .from(heartbeatRuns)
+        .where(eq(heartbeatRuns.id, run.id));
+      return { terminalized: false, status: current?.status ?? run.status };
+    }
+
+    // Telemetry is best-effort background work; it must not delay clearing
+    // the stale lock below, so fire it and do not await it.
+    void emitAgentTaskRun(db, updated);
+    // Same best-effort audit contract as the running-run backstop: the run
+    // update already committed the terminal status, so an audit failure must
+    // not abort the sweep before it clears the lock.
+    try {
+      await appendRecoveryRunEvent(updated, {
+        level: "warn",
+        message,
+        payload: {
+          source: "recovery.sweep_stale_issue_locks",
+          authority: "queued_run_pre_boot",
+          previousStatus: run.status,
+          terminalStatus: "interrupted",
+          createdAt: run.createdAt.toISOString(),
+          processBootAt: processBootAt.toISOString(),
+        },
+      });
+    } catch (error) {
+      logger.error(
+        { err: error, runId: run.id, previousStatus: run.status },
+        "failed to append recovery run event after terminalizing orphaned queued run; run stays terminal and the sweep clears the lock",
+      );
+    }
+    logger.warn(
+      {
+        runId: run.id,
+        authority: "queued_run_pre_boot",
+        previousStatus: run.status,
+        terminalStatus: "interrupted",
+      },
+      "terminalized orphaned queued heartbeat run in stale-lock sweep",
+    );
+    return { terminalized: true, status: updated.status };
+  }
+
   // Backstop sweeper: clears stale lock columns on issues whose checkoutRunId
   // or executionRunId points at a heartbeat_runs row that is either missing or
   // in a terminal status. Provides self-heal for stale locks that fell outside
   // releaseIssueExecutionAndPromote / clearCheckoutRunIfTerminal / adoption.
   // Before it evaluates cleanability, it terminalizes any referenced run that
   // still claims to be live but can no longer reach a terminal status on its
-  // own, so a stuck "running" run can no longer block the sweep. Idempotent and
-  // safe: clears at most one row's worth of lock columns per candidate.
+  // own — a stuck "running" run (process death or terminal issue) and, since
+  // NFM-6244, a pre-boot queued zombie that was never dispatched — so neither
+  // can block the sweep. Idempotent and safe: clears at most one row's worth
+  // of lock columns per candidate.
   async function sweepStaleIssueLocks() {
     const result = {
       cleared: 0,
@@ -9112,13 +9249,18 @@ async function retireObsoleteLivenessRecoveryIssues(findings: IssueLivenessFindi
     // Pre-pass: terminalize any referenced run that still claims to be live but
     // can no longer reach a terminal status on its own. This lets the sweep
     // clear the lock in the same pass instead of waiting for the run to reach a
-    // terminal status by another route.
+    // terminal status by another route. Queued rows route to the NFM-6244
+    // queued-run authority; every other status routes to the running-run
+    // backstop, which keeps skipping non-running rows itself.
     for (const row of runRows) {
-      const outcome = await terminalizeOrphanedRunningRun(row, {
-        referencingIssueTerminalStatus:
-          issueTerminalStatusByRunId.get(row.id) ?? null,
-        runReferencedByActiveIssue: runIdsReferencedByActiveIssue.has(row.id),
-      });
+      const outcome =
+        row.status === "queued"
+          ? await terminalizeOrphanedQueuedRun(row)
+          : await terminalizeOrphanedRunningRun(row, {
+              referencingIssueTerminalStatus:
+                issueTerminalStatusByRunId.get(row.id) ?? null,
+              runReferencedByActiveIssue: runIdsReferencedByActiveIssue.has(row.id),
+            });
       runStatusById.set(row.id, outcome.status);
       if (outcome.terminalized) result.terminalizedRunIds.push(row.id);
     }

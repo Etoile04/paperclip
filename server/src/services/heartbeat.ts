@@ -9516,6 +9516,12 @@ export interface HeartbeatServiceOptions {
   environmentRuntime?: HeartbeatEnvironmentRuntime;
   runtimeEnv?: Record<string, string | undefined>;
   /**
+   * NFM-6244: engine boot reference for the recovery backstop's queued-run
+   * authority. Defaults to heartbeat service construction time, which in
+   * production is the server boot; tests pin it explicitly.
+   */
+  processBootAt?: Date;
+  /**
    * Provider-boundary seam for persisted native-run recovery tests. Keeping
    * the seam here exercises the production reaper, claim, execution, package
    * session loop, persistence port, and finalizer without spawning a provider.
@@ -9775,9 +9781,15 @@ export function heartbeatService(
     cancelWorkForScope: cancelBudgetScopeWork,
   };
   const budgets = budgetService(db, budgetHooks);
+  // Captured once per service construction. In production the heartbeat
+  // service is constructed once per server boot, so this is the "current
+  // engine boot timestamp" the queued-run backstop (NFM-6244) compares a
+  // queued run's createdAt against.
+  const processBootAt = options.processBootAt ?? new Date();
   const recovery = recoveryService(db, {
     enqueueWakeup,
     liveRunExecutions,
+    processBootAt,
     settleExplicitContinuationRetry: releaseIssueExecutionAndPromote,
     scheduleRecoveryRetry: async (runId) => {
       const [run] = await db

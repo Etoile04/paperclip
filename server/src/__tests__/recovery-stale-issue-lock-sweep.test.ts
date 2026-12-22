@@ -3,6 +3,7 @@ import { eq } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   activityLog,
+  agentWakeupRequests,
   agents,
   companies,
   completionContracts,
@@ -24,6 +25,7 @@ const mockTelemetryClient = vi.hoisted(() => ({ track: vi.fn() }));
 vi.mock("../telemetry.ts", () => ({ getTelemetryClient: () => mockTelemetryClient }));
 
 import { heartbeatService } from "../services/heartbeat.ts";
+import { issueService } from "../services/issues.ts";
 import { recoveryService } from "../services/recovery/service.ts";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
@@ -52,6 +54,7 @@ describeEmbeddedPostgres("recovery sweepStaleIssueLocks", () => {
     await db.delete(nativeRunResults);
     await db.delete(issueComments);
     await db.delete(issueRelations);
+    await db.delete(agentWakeupRequests);
     await db.delete(activityLog);
     await db.delete(heartbeatRunEvents);
     await db.delete(heartbeatRuns);
@@ -994,5 +997,315 @@ describeEmbeddedPostgres("recovery sweepStaleIssueLocks", () => {
       .from(heartbeatRunEvents)
       .where(eq(heartbeatRunEvents.runId, runningRunId));
     expect(events).toEqual([]);
+  });
+
+  // NFM-6244: a queued run that was armed but never dispatched (for example,
+  // an engine outage killed the process between arming and dispatch) holds no
+  // process, no boot id, and no dispatchable wake entry. Every reap path
+  // ignores it, so an issue executionRunId lock it holds persists forever.
+  // The stale-lock sweep terminalizes such a run with the same authority
+  // pattern as the orphaned-running-run backstop.
+  async function seedQueuedZombie(options: { createdAt: Date }) {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const zombieRunId = randomUUID();
+    await db.insert(companies).values({
+      id: companyId,
+      name: "Paperclip",
+      issuePrefix: `T${companyId.replace(/-/g, "").slice(0, 6).toUpperCase()}`,
+      requireBoardApprovalForNewAgents: false,
+    });
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "Coder",
+      role: "engineer",
+      status: "active",
+      adapterType: "codex_local",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    });
+    // startedAt, processPid, processGroupId and controllerBootId all stay
+    // null: the run was armed but never dispatched.
+    await db.insert(heartbeatRuns).values({
+      id: zombieRunId,
+      companyId,
+      agentId,
+      status: "queued",
+      invocationSource: "manual",
+      createdAt: options.createdAt,
+    });
+    return { companyId, agentId, zombieRunId };
+  }
+
+  async function lockIssueToRun(input: {
+    companyId: string;
+    agentId: string;
+    runId: string;
+    status?: string;
+    title?: string;
+  }) {
+    const issueId = randomUUID();
+    await db.insert(issues).values({
+      id: issueId,
+      companyId: input.companyId,
+      title: input.title ?? "Queued zombie holds the lock",
+      status: input.status ?? "in_progress",
+      priority: "high",
+      assigneeAgentId: input.agentId,
+      checkoutRunId: input.runId,
+      executionRunId: input.runId,
+      executionLockedAt: new Date(),
+    });
+    return issueId;
+  }
+
+  it("terminalizes a pre-boot queued zombie holding an issue lock, then clears the lock (NFM-6244 AC1)", async () => {
+    // The zombie predates the current boot: it was armed before an engine
+    // restart and never dispatched afterwards.
+    const processBootAt = new Date(Date.now() - 60_000);
+    const { companyId, agentId, zombieRunId } = await seedQueuedZombie({
+      createdAt: new Date(Date.now() - 120_000),
+    });
+    const issueId = await lockIssueToRun({ companyId, agentId, runId: zombieRunId });
+
+    const result = await recoveryService(db, {
+      enqueueWakeup: vi.fn(),
+      processBootAt,
+    }).sweepStaleIssueLocks();
+
+    expect(result.terminalizedRunIds).toEqual([zombieRunId]);
+    expect(result.cleared).toBe(1);
+
+    const run = await db
+      .select({
+        status: heartbeatRuns.status,
+        errorCode: heartbeatRuns.errorCode,
+        finishedAt: heartbeatRuns.finishedAt,
+      })
+      .from(heartbeatRuns)
+      .where(eq(heartbeatRuns.id, zombieRunId))
+      .then((rows) => rows[0]);
+    expect(run?.status).toBe("interrupted");
+    expect(run?.errorCode).toBe("orphaned_queued_run");
+    expect(run?.finishedAt).not.toBeNull();
+
+    const lock = await db
+      .select({ checkoutRunId: issues.checkoutRunId, executionRunId: issues.executionRunId })
+      .from(issues)
+      .where(eq(issues.id, issueId))
+      .then((rows) => rows[0]);
+    expect(lock).toEqual({ checkoutRunId: null, executionRunId: null });
+
+    // The terminal write emits exactly one agent.task_run telemetry event.
+    await vi.waitFor(() => {
+      expect(mockTelemetryClient.track).toHaveBeenCalledTimes(1);
+    });
+    expect(mockTelemetryClient.track).toHaveBeenCalledWith(
+      "agent.task_run",
+      expect.objectContaining({ agent_id: agentId, state: "interrupted" }),
+    );
+  });
+
+  it("appends an audit event with source and previousStatus on terminalize (NFM-6244 AC4)", async () => {
+    const processBootAt = new Date(Date.now() - 60_000);
+    const { companyId, agentId, zombieRunId } = await seedQueuedZombie({
+      createdAt: new Date(Date.now() - 120_000),
+    });
+    await lockIssueToRun({ companyId, agentId, runId: zombieRunId });
+
+    await recoveryService(db, {
+      enqueueWakeup: vi.fn(),
+      processBootAt,
+    }).sweepStaleIssueLocks();
+
+    const event = await db
+      .select({ message: heartbeatRunEvents.message, payload: heartbeatRunEvents.payload })
+      .from(heartbeatRunEvents)
+      .where(eq(heartbeatRunEvents.runId, zombieRunId))
+      .then((rows) => rows[0]);
+    expect(event?.message).toContain("queued");
+    const payload = (event?.payload ?? {}) as Record<string, unknown>;
+    expect(payload.source).toBe("recovery.sweep_stale_issue_locks");
+    expect(payload.previousStatus).toBe("queued");
+  });
+
+  it.each(["queued", "claimed", "deferred_issue_execution"])(
+    "preserves a pre-boot queued zombie while a pending wake row (%s) can still dispatch it (NFM-6244 AC2)",
+    async (wakeStatus) => {
+      const processBootAt = new Date(Date.now() - 60_000);
+      const { companyId, agentId, zombieRunId } = await seedQueuedZombie({
+        createdAt: new Date(Date.now() - 120_000),
+      });
+      const issueId = await lockIssueToRun({ companyId, agentId, runId: zombieRunId });
+      // NFM-5747 exactly-once: a wake entry that can still dispatch the run
+      // forbids the backstop, even with full process-death evidence.
+      await db.insert(agentWakeupRequests).values({
+        companyId,
+        agentId,
+        source: "automation",
+        status: wakeStatus,
+        runId: zombieRunId,
+      });
+
+      const result = await recoveryService(db, {
+        enqueueWakeup: vi.fn(),
+        processBootAt,
+      }).sweepStaleIssueLocks();
+
+      expect(result).toEqual({ cleared: 0, issueIds: [], terminalizedRunIds: [] });
+      await expect(
+        db
+          .select({ status: heartbeatRuns.status })
+          .from(heartbeatRuns)
+          .where(eq(heartbeatRuns.id, zombieRunId)),
+      ).resolves.toEqual([{ status: "queued" }]);
+      await expect(
+        db
+          .select({ checkoutRunId: issues.checkoutRunId, executionRunId: issues.executionRunId })
+          .from(issues)
+          .where(eq(issues.id, issueId)),
+      ).resolves.toEqual([
+        { checkoutRunId: zombieRunId, executionRunId: zombieRunId },
+      ]);
+      expect(mockTelemetryClient.track).not.toHaveBeenCalled();
+    },
+  );
+
+  it("does not touch a queued run created after boot that is genuinely awaiting dispatch (NFM-6244 AC3)", async () => {
+    const processBootAt = new Date(Date.now() - 60_000);
+    // Created AFTER the boot reference: the run is a fresh queue entry, not a
+    // pre-boot survivor, so the grace window protects it.
+    const { companyId, agentId, zombieRunId } = await seedQueuedZombie({
+      createdAt: new Date(Date.now() - 5_000),
+    });
+    const issueId = await lockIssueToRun({ companyId, agentId, runId: zombieRunId });
+
+    const result = await recoveryService(db, {
+      enqueueWakeup: vi.fn(),
+      processBootAt,
+    }).sweepStaleIssueLocks();
+
+    expect(result).toEqual({ cleared: 0, issueIds: [], terminalizedRunIds: [] });
+    await expect(
+      db
+        .select({ status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode })
+        .from(heartbeatRuns)
+        .where(eq(heartbeatRuns.id, zombieRunId)),
+    ).resolves.toEqual([{ status: "queued", errorCode: null }]);
+    await expect(
+      db
+        .select({ checkoutRunId: issues.checkoutRunId, executionRunId: issues.executionRunId })
+        .from(issues)
+        .where(eq(issues.id, issueId)),
+    ).resolves.toEqual([
+      { checkoutRunId: zombieRunId, executionRunId: zombieRunId },
+    ]);
+    expect(mockTelemetryClient.track).not.toHaveBeenCalled();
+  });
+
+  it("reapOrphanedRuns leaves the queued zombie untouched; the stale-lock sweep owns it (NFM-6244 AC5 path 1)", async () => {
+    const { companyId, agentId, zombieRunId } = await seedQueuedZombie({
+      createdAt: new Date(Date.now() - 120_000),
+    });
+    const issueId = await lockIssueToRun({ companyId, agentId, runId: zombieRunId });
+
+    // The orphan reaper's candidate query selects only "running" rows, so the
+    // queued zombie survives a full reaper pass with its lock intact.
+    const heartbeat = heartbeatService(db);
+    await heartbeat.reapOrphanedRuns();
+    await expect(
+      db
+        .select({ status: heartbeatRuns.status })
+        .from(heartbeatRuns)
+        .where(eq(heartbeatRuns.id, zombieRunId)),
+    ).resolves.toEqual([{ status: "queued" }]);
+    await expect(
+      db
+        .select({ executionRunId: issues.executionRunId })
+        .from(issues)
+        .where(eq(issues.id, issueId)),
+    ).resolves.toEqual([{ executionRunId: zombieRunId }]);
+
+    // The stale-lock sweep (with its pre-boot authority) is the reap path
+    // that terminalizes it and clears the lock.
+    const result = await heartbeat.sweepStaleIssueLocks();
+    expect(result.terminalizedRunIds).toEqual([zombieRunId]);
+    expect(result.cleared).toBe(1);
+  });
+
+  it("does not apply the issue-terminal running-run authority to a queued zombie — the queued authority owns it (NFM-6244 AC5 path 2)", async () => {
+    const processBootAt = new Date(Date.now() - 60_000);
+    const { companyId, agentId, zombieRunId } = await seedQueuedZombie({
+      createdAt: new Date(Date.now() - 120_000),
+    });
+    // A terminal issue does NOT map a queued run to "succeeded"/"cancelled":
+    // terminalizeOrphanedRunningRun must keep skipping non-running rows, and
+    // the queued authority's own outcome must win.
+    const issueId = await lockIssueToRun({
+      companyId,
+      agentId,
+      runId: zombieRunId,
+      status: "done",
+      title: "Done issue holds a pre-boot queued zombie",
+    });
+
+    const result = await recoveryService(db, {
+      enqueueWakeup: vi.fn(),
+      processBootAt,
+    }).sweepStaleIssueLocks();
+
+    expect(result.terminalizedRunIds).toEqual([zombieRunId]);
+    expect(result.cleared).toBe(1);
+    const run = await db
+      .select({ status: heartbeatRuns.status, errorCode: heartbeatRuns.errorCode })
+      .from(heartbeatRuns)
+      .where(eq(heartbeatRuns.id, zombieRunId))
+      .then((rows) => rows[0]);
+    expect(run?.status).toBe("interrupted");
+    expect(run?.errorCode).toBe("orphaned_queued_run");
+    await expect(
+      db
+        .select({ executionRunId: issues.executionRunId })
+        .from(issues)
+        .where(eq(issues.id, issueId)),
+    ).resolves.toEqual([{ executionRunId: null }]);
+  });
+
+  it("clearExecutionRunIfTerminal preserves the lock while the run is queued and clears it once terminalized (NFM-6244 AC5 path 4)", async () => {
+    const { companyId, agentId, zombieRunId } = await seedQueuedZombie({
+      createdAt: new Date(Date.now() - 120_000),
+    });
+    const issueId = await lockIssueToRun({ companyId, agentId, runId: zombieRunId });
+
+    // On-touch clearing requires a terminal run: "queued" is not terminal, so
+    // the lock holds even though the zombie will never dispatch.
+    const issueSvc = issueService(db);
+    expect(await issueSvc.clearExecutionRunIfTerminal(issueId)).toBe(false);
+    await expect(
+      db
+        .select({ executionRunId: issues.executionRunId })
+        .from(issues)
+        .where(eq(issues.id, issueId)),
+    ).resolves.toEqual([{ executionRunId: zombieRunId }]);
+
+    // Once the backstop terminalized the run (the sweep's CAS outcome), the
+    // on-touch path clears the same lock without any special casing.
+    await db
+      .update(heartbeatRuns)
+      .set({
+        status: "interrupted",
+        errorCode: "orphaned_queued_run",
+        finishedAt: new Date(),
+      })
+      .where(eq(heartbeatRuns.id, zombieRunId));
+    expect(await issueSvc.clearExecutionRunIfTerminal(issueId)).toBe(true);
+    await expect(
+      db
+        .select({ executionRunId: issues.executionRunId })
+        .from(issues)
+        .where(eq(issues.id, issueId)),
+    ).resolves.toEqual([{ executionRunId: null }]);
   });
 });
